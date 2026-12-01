@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 
+import type { CandidatoPfx } from "./escolher-pfx.server";
 import { nomePlausivel } from "./formatters";
 
 export type Locadora = {
@@ -48,7 +49,12 @@ export function certificadoValido(l: {
 export type LocadoraComCertificado = {
   locadora: Locadora;
   email: string;
-  certificadoUrl: string;
+  /**
+   * Certificados (.pfx) em ordem de preferência: primeiro o do Portal do
+   * Cliente, que é a fonte atual, depois o do Bubble como reserva. A
+   * assinatura usa o primeiro que a senha abrir.
+   */
+  certificados: CandidatoPfx[];
   certificadoSenha: string;
 };
 
@@ -147,6 +153,9 @@ export const getLocadoras = createServerFn({ method: "GET" })
  * Localiza uma locadora pelo id e devolve os dados dela junto com o
  * certificado. Só pode ser chamada de dentro de um handler server-side.
  *
+ * O .pfx vem do Portal do Cliente, com o do Bubble de reserva. A senha
+ * sempre vem do Bubble.
+ *
  * O endpoint do Bubble não filtra por id e devolve no máximo 50 por página,
  * então percorre as páginas até achar.
  */
@@ -163,10 +172,16 @@ export async function getLocadoraComCertificado(
 
     const achada = pagina.locadoras.find((l) => str(l._id) === locadoraId);
     if (achada) {
+      const { buscarCertificadoPortal } = await import("./portal-arquivos.server");
+      const doPortal = await buscarCertificadoPortal(locadoraId);
+      const doBubble = str(achada.certificado);
+      const certificados: CandidatoPfx[] = [];
+      if (doPortal) certificados.push({ url: doPortal, origem: "portal" });
+      if (doBubble) certificados.push({ url: doBubble, origem: "bubble" });
       return {
         locadora: normalize(achada),
         email: str(achada.email),
-        certificadoUrl: str(achada.certificado),
+        certificados,
         certificadoSenha: str(achada.certificado_senha),
       };
     }

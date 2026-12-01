@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 
 import { nomePlausivel } from "./formatters";
+import type { FalhaPfx } from "./escolher-pfx.server";
 import type { DadosProcuracao, Representante } from "./procuracao-pdf.server";
 
 /**
@@ -46,24 +47,6 @@ function slug(nome: string): string {
     .replace(/^-+|-+$/g, "")
     .toLowerCase();
   return limpo || "locadora";
-}
-
-/**
- * Um .pfx (PKCS#12) é DER e sempre começa com um SEQUENCE ASN.1 (0x30). Já
- * aconteceu de subirem a imagem de assinatura no campo do certificado, e o erro
- * que vinha do node-forge não dizia nada de útil — aqui o problema é nomeado.
- */
-function descreverArquivoInvalido(buf: Buffer): string | null {
-  if (buf.length > 8 && buf[0] === 0x89 && buf.subarray(1, 4).toString() === "PNG") {
-    return "uma imagem PNG";
-  }
-  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8) return "uma imagem JPEG";
-  if (buf.subarray(0, 4).toString() === "%PDF") return "um PDF";
-  if (buf.subarray(0, 5).toString() === "-----") {
-    return "um certificado em formato PEM, não PKCS#12";
-  }
-  if (buf[0] !== 0x30) return "um arquivo que não é PKCS#12";
-  return null;
 }
 
 /**
@@ -274,6 +257,33 @@ async function publicarProcuracao(pdf: Buffer, nomeArquivo: string): Promise<str
   }
 }
 
+/**
+ * Nenhum certificado serviu. A mensagem fala da fonte preferida (a primeira
+ * tentada): é ela que o usuário tem que corrigir.
+ */
+function falharCertificado(falhas: FalhaPfx[]): never {
+  const principal = falhas[0];
+  if (!principal) {
+    falhar("validar-certificado", "Esta locadora não possui certificado digital cadastrado.");
+  }
+  const onde = principal.origem === "portal" ? "no Portal do Cliente" : "no cadastro do Bubble";
+  if (principal.motivo === "download") {
+    falhar("baixar-pfx", "Falha ao baixar o certificado digital.");
+  }
+  if (principal.motivo === "arquivo-invalido") {
+    falhar(
+      "validar-certificado",
+      `O certificado desta locadora contém ${principal.detalhe}, não um arquivo .pfx. Corrija ${onde}.`,
+    );
+  }
+  falhar(
+    "validar-certificado",
+    principal.origem === "portal"
+      ? "A senha cadastrada no Bubble não abre o certificado enviado no Portal do Cliente. Atualize a senha no Bubble."
+      : "Senha do certificado digital incorreta.",
+  );
+}
+
 async function carregarLocadora(locadoraId: string) {
   const { getLocadoraComCertificado } = await import("./locadoras.functions");
   const registro = await getLocadoraComCertificado(locadoraId);
@@ -282,7 +292,8 @@ async function carregarLocadora(locadoraId: string) {
   log("buscar-locadora", {
     id: locadoraId,
     nome: registro.locadora.nomeSocial,
-    temCertificado: !!registro.certificadoUrl && !!registro.certificadoSenha,
+    temCertificado: registro.certificados.length > 0 && !!registro.certificadoSenha,
+    origensCertificado: registro.certificados.map((c) => c.origem),
     vencimento: registro.locadora.certificadoVencimento,
   });
   return registro;
@@ -331,11 +342,11 @@ export const gerarProcuracaoAssinada = createServerFn({ method: "POST" })
     const session = await getAppSession();
     if (!session.data.userId) throw new Error("Não autenticado");
 
-    const { locadora, email, certificadoUrl, certificadoSenha } = await carregarLocadora(
+    const { locadora, email, certificados, certificadoSenha } = await carregarLocadora(
       data.locadoraId,
     );
 
-    if (!certificadoUrl || !certificadoSenha) {
+    if (certificados.length === 0 || !certificadoSenha) {
       falhar("validar-certificado", "Esta locadora não possui certificado digital cadastrado.");
     }
     if (locadora.certificadoVencimento && locadora.certificadoVencimento < Date.now()) {
@@ -346,24 +357,15 @@ export const gerarProcuracaoAssinada = createServerFn({ method: "POST" })
       );
     }
 
-    let pfxBuffer: Buffer;
-    try {
-      const url = certificadoUrl.startsWith("//") ? `https:${certificadoUrl}` : certificadoUrl;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      pfxBuffer = Buffer.from(await res.arrayBuffer());
-      log("baixar-pfx", { bytes: pfxBuffer.length, tipo: res.headers.get("content-type") });
-    } catch (e) {
-      falhar("baixar-pfx", "Falha ao baixar o certificado digital.", e);
-    }
-
-    const arquivoInvalido = descreverArquivoInvalido(pfxBuffer);
-    if (arquivoInvalido) {
-      falhar(
-        "validar-certificado",
-        `O campo de certificado desta locadora contém ${arquivoInvalido}, não um arquivo .pfx. Corrija o cadastro no Bubble.`,
-      );
-    }
+    const { escolherPfx } = await import("./escolher-pfx.server");
+    const escolha = await escolherPfx(certificados, certificadoSenha);
+    if (!escolha.ok) falharCertificado(escolha.falhas);
+    const pfxBuffer = escolha.pfx;
+    log("baixar-pfx", {
+      bytes: pfxBuffer.length,
+      origem: escolha.origem,
+      descartados: escolha.falhas,
+    });
 
     const { nomeTitular, representante } = await lerCertificado(pfxBuffer, certificadoSenha);
     if (nomeTitular && nomeTitular !== locadora.nomeSocial) {
