@@ -1,26 +1,31 @@
 /**
- * Escolhe, entre os certificados disponíveis da locadora, o primeiro que a
- * senha cadastrada consegue abrir.
+ * Escolhe, entre os certificados disponíveis da locadora, o primeiro que
+ * alguma das senhas conhecidas consegue abrir.
  *
- * O .pfx atual fica no Portal do Cliente, mas a senha continua no Bubble. Em
- * algumas locadoras essa senha é a do certificado antigo (ainda no Bubble), não
- * a do que foi enviado ao portal. Testar em ordem evita que trocar a fonte
- * do arquivo faça essas locadoras pararem de assinar.
+ * O .pfx e a senha atuais ficam no Portal do Cliente; o Bubble tem os antigos.
+ * Nem sempre os dois lados batem (senha errada no portal e certa no Bubble, ou
+ * a do Bubble sendo a do certificado anterior), então cada certificado é
+ * testado com as senhas em ordem de preferência antes de cair no próximo.
  */
 
 export type OrigemCertificado = "portal" | "bubble";
 
-export type CandidatoPfx = { url: string; origem: OrigemCertificado };
+export type CandidatoPfx = {
+  url: string;
+  origem: OrigemCertificado;
+  /** Senhas a tentar neste arquivo, na ordem de preferência. */
+  senhas: string[];
+};
 
 export type FalhaPfx = {
   origem: OrigemCertificado;
-  motivo: "download" | "arquivo-invalido" | "senha";
+  motivo: "download" | "arquivo-invalido" | "senha" | "sem-senha";
   /** Para "arquivo-invalido": o que veio no lugar do .pfx. */
   detalhe?: string;
 };
 
 export type ResultadoPfx =
-  | { ok: true; pfx: Buffer; origem: OrigemCertificado; falhas: FalhaPfx[] }
+  | { ok: true; pfx: Buffer; origem: OrigemCertificado; senha: string; falhas: FalhaPfx[] }
   | { ok: false; falhas: FalhaPfx[] };
 
 type Dependencias = {
@@ -72,14 +77,45 @@ export async function senhaAbrePfx(pfx: Buffer, senha: string): Promise<boolean>
   }
 }
 
+/**
+ * Vencimento real do certificado, lido de dentro do .pfx. O titular é o
+ * certificado cujo CN traz o documento ("NOME:CNPJ"), não a AC da cadeia.
+ *
+ * A data do cadastro no Bubble (certificado_vencimento) não serve aqui: quando
+ * a locadora renova e sobe o novo .pfx no portal, a data do Bubble continua
+ * sendo a do certificado antigo.
+ */
+export async function validadeDoPfx(pfx: Buffer, senha: string): Promise<Date | null> {
+  const forge = (await import("node-forge")).default;
+  try {
+    const p12 = forge.pkcs12.pkcs12FromAsn1(
+      forge.asn1.fromDer(forge.util.createBuffer(pfx.toString("binary"))),
+      senha,
+    );
+    const certs = (p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag] ?? [])
+      .map((b) => b.cert)
+      .filter((c): c is NonNullable<typeof c> => !!c);
+    const titular =
+      certs.find((c) => String(c.subject.getField("CN")?.value ?? "").includes(":")) ?? certs[0];
+    return titular?.validity.notAfter ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function escolherPfx(
   candidatos: CandidatoPfx[],
-  senha: string,
   { baixar, senhaAbre }: Dependencias = { baixar: baixarPfx, senhaAbre: senhaAbrePfx },
 ): Promise<ResultadoPfx> {
   const falhas: FalhaPfx[] = [];
 
-  for (const { url, origem } of candidatos) {
+  for (const { url, origem, senhas } of candidatos) {
+    const tentativas = [...new Set(senhas.filter(Boolean))];
+    if (tentativas.length === 0) {
+      falhas.push({ origem, motivo: "sem-senha" });
+      continue;
+    }
+
     let pfx: Buffer;
     try {
       pfx = await baixar(url);
@@ -95,12 +131,19 @@ export async function escolherPfx(
       continue;
     }
 
-    if (!(await senhaAbre(pfx, senha))) {
+    let senhaQueAbre: string | null = null;
+    for (const senha of tentativas) {
+      if (await senhaAbre(pfx, senha)) {
+        senhaQueAbre = senha;
+        break;
+      }
+    }
+    if (senhaQueAbre === null) {
       falhas.push({ origem, motivo: "senha" });
       continue;
     }
 
-    return { ok: true, pfx, origem, falhas };
+    return { ok: true, pfx, origem, senha: senhaQueAbre, falhas };
   }
 
   return { ok: false, falhas };

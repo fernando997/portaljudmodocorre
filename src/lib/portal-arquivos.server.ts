@@ -3,8 +3,8 @@
  * `consultar-arquivos` do Supabase). Server-only: as chaves da API não podem
  * ir para o browser.
  *
- * Hoje só o certificado digital é usado daqui — a senha dele continua no
- * cadastro do Bubble, que a API do portal não devolve.
+ * Hoje só o certificado digital é usado daqui: o .pfx e a senha dele
+ * (`senha_certificado`). O Bubble guarda os antigos e fica como reserva.
  */
 
 export const PORTAL_ARQUIVOS_URL =
@@ -18,7 +18,11 @@ export type ArquivoPortal = {
   nome: string;
   file_url: string;
   created_at: string;
+  /** Só no certificado_digital. Nunca pode ir para o browser. */
+  senha_certificado?: string | null;
 };
+
+export type CertificadoDoPortal = { url: string; senha: string };
 
 type RespostaPortal = {
   success?: boolean;
@@ -35,16 +39,17 @@ export function escolherCertificado(arquivos: ArquivoPortal[]): ArquivoPortal | 
 }
 
 /**
- * URL do .pfx/.p12 da locadora no portal, ou null quando não há (locadora sem
- * investidor no portal, sem certificado enviado, portal fora do ar ou chaves
- * não configuradas). Nunca lança: null faz o chamador cair no Bubble.
+ * Consulta o portal. `ok: false` quando não deu para saber (portal fora do
+ * ar, chave ausente); `cert: null` quando o portal respondeu e não há certificado.
  */
-export async function buscarCertificadoPortal(locadoraBubbleId: string): Promise<string | null> {
+async function consultarCertificado(
+  locadoraBubbleId: string,
+): Promise<{ ok: true; cert: CertificadoDoPortal | null } | { ok: false }> {
   // As três variáveis guardam os cabeçalhos já prontos, como no curl da API:
   // PROCURACAO_API → apikey, PROCURACAO_AUTH → Authorization ("Bearer …"),
   // PROCURACAO_X_API_KEY → x-api-key (a chave que a função realmente confere).
   const apiKey = process.env.PROCURACAO_X_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey) return { ok: false };
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -62,9 +67,113 @@ export async function buscarCertificadoPortal(locadoraBubbleId: string): Promise
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const json = (await res.json()) as RespostaPortal;
-    return escolherCertificado(json.arquivos ?? [])?.file_url ?? null;
+    const c = escolherCertificado(json.arquivos ?? []);
+    return {
+      ok: true,
+      cert: c ? { url: c.file_url, senha: String(c.senha_certificado ?? "") } : null,
+    };
   } catch (e) {
     console.error("[PORTAL] falha ao consultar arquivos da locadora", locadoraBubbleId, e);
-    return null;
+    return { ok: false };
   }
+}
+
+/**
+ * URL e senha do .pfx/.p12 da locadora no portal, ou null quando não há
+ * (locadora sem investidor no portal, sem certificado enviado, portal fora do
+ * ar ou chave não configurada). Nunca lança: null faz o chamador cair no Bubble.
+ * Senha vazia quando o portal ainda não tem a senha daquele certificado.
+ *
+ * Sempre consulta na hora — a assinatura não pode usar um certificado de cache.
+ */
+export async function buscarCertificadoPortal(
+  locadoraBubbleId: string,
+): Promise<CertificadoDoPortal | null> {
+  const r = await consultarCertificado(locadoraBubbleId);
+  return r.ok ? r.cert : null;
+}
+
+/**
+ * As telas (listagem de locadoras e vitrine) precisam saber, por locadora da
+ * página, se há certificado no portal e até quando ele vale. A validade vem de
+ * dentro do .pfx (aberto com a senha do portal, ou a do Bubble de reserva),
+ * porque a data do cadastro no Bubble fica velha quando a locadora renova.
+ *
+ * Uma consulta + download por locadora a cada carregamento seria lento, então
+ * a resposta fica guardada por alguns minutos. Falha do portal ou do download
+ * não entra no cache: na próxima carga tenta de novo.
+ */
+export type CertificadoPortal = {
+  /** Vencimento lido do .pfx; null quando nenhuma senha conhecida abre o arquivo. */
+  validoAte: number | null;
+  /** O portal tem senha cadastrada para este certificado. */
+  temSenha: boolean;
+};
+
+const CACHE_MS = 5 * 60_000;
+const CONCORRENCIA = 50;
+const cache = new Map<string, { cert: CertificadoPortal | null; expira: number }>();
+
+export function limparCacheCertificados() {
+  cache.clear();
+}
+
+async function lerCertificadoPortal(
+  id: string,
+  senhaBubble: string,
+): Promise<{ ok: true; cert: CertificadoPortal | null } | { ok: false }> {
+  const r = await consultarCertificado(id);
+  if (!r.ok) return { ok: false };
+  if (!r.cert) return { ok: true, cert: null };
+
+  const { baixarPfx, validadeDoPfx } = await import("./escolher-pfx.server");
+  const temSenha = !!r.cert.senha;
+  const senhas = [...new Set([r.cert.senha, senhaBubble].filter(Boolean))];
+  if (senhas.length === 0) return { ok: true, cert: { validoAte: null, temSenha } };
+
+  try {
+    const pfx = await baixarPfx(r.cert.url);
+    for (const senha of senhas) {
+      const validade = await validadeDoPfx(pfx, senha);
+      if (validade) return { ok: true, cert: { validoAte: validade.getTime(), temSenha } };
+    }
+    return { ok: true, cert: { validoAte: null, temSenha } };
+  } catch (e) {
+    console.error("[PORTAL] falha ao baixar o certificado da locadora", id, e);
+    return { ok: false };
+  }
+}
+
+export async function certificadosNoPortal(
+  locadoras: { id: string; senhaBubble: string }[],
+): Promise<Map<string, CertificadoPortal>> {
+  const agora = Date.now();
+  const resultado = new Map<string, CertificadoPortal>();
+  const pendentes = new Map<string, string>();
+  // A senha do Bubble entra na chave: trocá-la muda a leitura do .pfx.
+  const chave = (id: string, senha: string) => JSON.stringify([id, senha]);
+
+  for (const { id, senhaBubble } of locadoras) {
+    if (!id || pendentes.has(id) || resultado.has(id)) continue;
+    const c = cache.get(chave(id, senhaBubble));
+    if (c && c.expira > agora) {
+      if (c.cert) resultado.set(id, c.cert);
+    } else {
+      pendentes.set(id, senhaBubble);
+    }
+  }
+
+  const fila = [...pendentes];
+  for (let i = 0; i < fila.length; i += CONCORRENCIA) {
+    await Promise.all(
+      fila.slice(i, i + CONCORRENCIA).map(async ([id, senhaBubble]) => {
+        const r = await lerCertificadoPortal(id, senhaBubble);
+        if (!r.ok) return;
+        cache.set(chave(id, senhaBubble), { cert: r.cert, expira: Date.now() + CACHE_MS });
+        if (r.cert) resultado.set(id, r.cert);
+      }),
+    );
+  }
+
+  return resultado;
 }

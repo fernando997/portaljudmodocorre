@@ -276,11 +276,15 @@ function falharCertificado(falhas: FalhaPfx[]): never {
       `O certificado desta locadora contém ${principal.detalhe}, não um arquivo .pfx. Corrija ${onde}.`,
     );
   }
+  if (principal.motivo === "sem-senha") {
+    falhar(
+      "validar-certificado",
+      `O certificado desta locadora está sem senha. Cadastre-a ${onde}.`,
+    );
+  }
   falhar(
     "validar-certificado",
-    principal.origem === "portal"
-      ? "A senha cadastrada no Bubble não abre o certificado enviado no Portal do Cliente. Atualize a senha no Bubble."
-      : "Senha do certificado digital incorreta.",
+    `A senha cadastrada não abre o certificado digital. Corrija a senha ${onde}.`,
   );
 }
 
@@ -292,8 +296,11 @@ async function carregarLocadora(locadoraId: string) {
   log("buscar-locadora", {
     id: locadoraId,
     nome: registro.locadora.nomeSocial,
-    temCertificado: registro.certificados.length > 0 && !!registro.certificadoSenha,
-    origensCertificado: registro.certificados.map((c) => c.origem),
+    certificados: registro.certificados.map((c) => ({
+      origem: c.origem,
+      // Só a quantidade: senha nunca vai para o log.
+      senhas: c.senhas.length,
+    })),
     vencimento: registro.locadora.certificadoVencimento,
   });
   return registro;
@@ -342,30 +349,40 @@ export const gerarProcuracaoAssinada = createServerFn({ method: "POST" })
     const session = await getAppSession();
     if (!session.data.userId) throw new Error("Não autenticado");
 
-    const { locadora, email, certificados, certificadoSenha } = await carregarLocadora(
-      data.locadoraId,
-    );
+    const { locadora, email, certificados } = await carregarLocadora(data.locadoraId);
 
-    if (certificados.length === 0 || !certificadoSenha) {
+    if (certificados.length === 0) {
       falhar("validar-certificado", "Esta locadora não possui certificado digital cadastrado.");
     }
-    if (locadora.certificadoVencimento && locadora.certificadoVencimento < Date.now()) {
-      const dataBr = new Date(locadora.certificadoVencimento).toLocaleDateString("pt-BR");
+
+    const { escolherPfx, validadeDoPfx } = await import("./escolher-pfx.server");
+    const escolha = await escolherPfx(certificados);
+    if (!escolha.ok) falharCertificado(escolha.falhas);
+    const pfxBuffer = escolha.pfx;
+    const certificadoSenha = escolha.senha;
+
+    // Vale a data de dentro do .pfx: a do Bubble fica desatualizada quando a
+    // locadora renova e sobe o certificado novo no portal. Só sem ela (arquivo
+    // ilegível) cai na data do cadastro.
+    const validoAte =
+      (await validadeDoPfx(pfxBuffer, certificadoSenha))?.getTime() ??
+      locadora.certificadoVencimento;
+    log("baixar-pfx", {
+      bytes: pfxBuffer.length,
+      origem: escolha.origem,
+      descartados: escolha.falhas,
+      validoAte: validoAte ? new Date(validoAte).toISOString() : null,
+      vencimentoBubble: locadora.certificadoVencimento
+        ? new Date(locadora.certificadoVencimento).toISOString()
+        : null,
+    });
+    if (validoAte && validoAte < Date.now()) {
+      const dataBr = new Date(validoAte).toLocaleDateString("pt-BR");
       falhar(
         "validar-certificado",
         `Certificado digital vencido em ${dataBr}. Renove antes de assinar.`,
       );
     }
-
-    const { escolherPfx } = await import("./escolher-pfx.server");
-    const escolha = await escolherPfx(certificados, certificadoSenha);
-    if (!escolha.ok) falharCertificado(escolha.falhas);
-    const pfxBuffer = escolha.pfx;
-    log("baixar-pfx", {
-      bytes: pfxBuffer.length,
-      origem: escolha.origem,
-      descartados: escolha.falhas,
-    });
 
     const { nomeTitular, representante } = await lerCertificado(pfxBuffer, certificadoSenha);
     if (nomeTitular && nomeTitular !== locadora.nomeSocial) {

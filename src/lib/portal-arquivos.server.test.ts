@@ -3,8 +3,11 @@ import {
   PORTAL_ARQUIVOS_URL,
   buscarCertificadoPortal,
   escolherCertificado,
+  limparCacheCertificados,
+  certificadosNoPortal,
   type ArquivoPortal,
 } from "./portal-arquivos.server";
+import { gerarPfxDeTeste } from "./pfx-de-teste.test-utils";
 
 function arquivo(p: Partial<ArquivoPortal>): ArquivoPortal {
   return {
@@ -98,18 +101,35 @@ describe("buscarCertificadoPortal", () => {
     expect(JSON.parse(init.body)).toEqual({ locadora_bubble_id: "1700000000000x123" });
   });
 
-  it("devolve a URL do certificado digital do portal", async () => {
+  it("devolve a URL e a senha do certificado digital do portal", async () => {
     fetchMock.mockResolvedValue(
       resposta({
         success: true,
         total: 2,
         arquivos: [
           arquivo({ tipo: "cnpj" }),
-          arquivo({ tipo: "certificado_digital", file_url: "https://x/cert.pfx" }),
+          arquivo({
+            tipo: "certificado_digital",
+            file_url: "https://x/cert.pfx",
+            senha_certificado: "s3nha",
+          }),
         ],
       }),
     );
-    expect(await buscarCertificadoPortal("loc")).toBe("https://x/cert.pfx");
+    expect(await buscarCertificadoPortal("loc")).toEqual({
+      url: "https://x/cert.pfx",
+      senha: "s3nha",
+    });
+  });
+
+  it("senha vazia quando o portal ainda não tem a senha do certificado", async () => {
+    fetchMock.mockResolvedValue(
+      resposta({
+        success: true,
+        arquivos: [arquivo({ tipo: "certificado_digital", file_url: "https://x/cert.pfx" })],
+      }),
+    );
+    expect(await buscarCertificadoPortal("loc")).toEqual({ url: "https://x/cert.pfx", senha: "" });
   });
 
   it("devolve null quando a locadora não tem investidor no portal", async () => {
@@ -139,5 +159,101 @@ describe("buscarCertificadoPortal", () => {
     vi.stubEnv("PROCURACAO_X_API_KEY", "");
     expect(await buscarCertificadoPortal("loc")).toBe(null);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("certificadosNoPortal", () => {
+  const fetchMock = vi.fn();
+  const VENCE = new Date(2027, 4, 20);
+  const PFX = gerarPfxDeTeste("certa", VENCE);
+  /** id → senha que o portal devolve para o certificado. */
+  const portal = new Map([
+    ["a", "certa"],
+    ["c", "certa"],
+    ["senha-errada", "errada"],
+    ["sem-senha", ""],
+  ]);
+
+  beforeEach(() => {
+    limparCacheCertificados();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubEnv("PROCURACAO_X_API_KEY", "x-key");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchMock.mockImplementation(async (url: string, init?: { body: string }) => {
+      if (url.endsWith(".pfx")) return new Response(new Uint8Array(PFX), { status: 200 });
+      const id = JSON.parse(init!.body).locadora_bubble_id as string;
+      return resposta({
+        success: true,
+        arquivos: portal.has(id)
+          ? [
+              arquivo({
+                tipo: "certificado_digital",
+                file_url: `https://x/${id}.pfx`,
+                senha_certificado: portal.get(id),
+              }),
+            ]
+          : [],
+      });
+    });
+  });
+
+  afterEach(() => {
+    fetchMock.mockReset();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  const consultas = () => fetchMock.mock.calls.filter((c) => c[0] === PORTAL_ARQUIVOS_URL).length;
+
+  it("devolve só as locadoras com certificado no portal, com a validade lida do .pfx", async () => {
+    const r = await certificadosNoPortal([
+      { id: "a", senhaBubble: "" },
+      { id: "b", senhaBubble: "" },
+      { id: "c", senhaBubble: "" },
+    ]);
+    expect([...r.keys()].sort()).toEqual(["a", "c"]);
+    expect(r.get("a")).toEqual({ validoAte: VENCE.getTime(), temSenha: true });
+  });
+
+  it("usa a senha do Bubble quando a do portal não abre o .pfx", async () => {
+    const r = await certificadosNoPortal([{ id: "senha-errada", senhaBubble: "certa" }]);
+    expect(r.get("senha-errada")?.validoAte).toBe(VENCE.getTime());
+  });
+
+  it("validade null quando nenhuma senha abre, mas o certificado continua listado", async () => {
+    const r = await certificadosNoPortal([{ id: "senha-errada", senhaBubble: "outra" }]);
+    expect(r.get("senha-errada")).toEqual({ validoAte: null, temSenha: true });
+  });
+
+  it("marca quando o portal não tem senha para o certificado", async () => {
+    const r = await certificadosNoPortal([{ id: "sem-senha", senhaBubble: "" }]);
+    expect(r.get("sem-senha")).toEqual({ validoAte: null, temSenha: false });
+  });
+
+  it("consulta cada locadora uma vez só, mesmo repetida", async () => {
+    await certificadosNoPortal([
+      { id: "a", senhaBubble: "" },
+      { id: "a", senhaBubble: "" },
+      { id: "b", senhaBubble: "" },
+      { id: "", senhaBubble: "" },
+    ]);
+    expect(consultas()).toBe(2);
+  });
+
+  it("reaproveita a resposta em chamadas seguidas (cache)", async () => {
+    await certificadosNoPortal([{ id: "a", senhaBubble: "" }]);
+    await certificadosNoPortal([
+      { id: "a", senhaBubble: "" },
+      { id: "b", senhaBubble: "" },
+    ]);
+    expect(consultas()).toBe(2);
+  });
+
+  it("não guarda em cache quando o portal falha, para tentar de novo depois", async () => {
+    fetchMock.mockResolvedValueOnce(resposta({ error: "boom" }, 500));
+    expect((await certificadosNoPortal([{ id: "a", senhaBubble: "" }])).size).toBe(0);
+    expect((await certificadosNoPortal([{ id: "a", senhaBubble: "" }])).has("a")).toBe(true);
+    expect(consultas()).toBe(2);
   });
 });

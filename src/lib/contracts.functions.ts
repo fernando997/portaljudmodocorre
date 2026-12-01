@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 
-import { certificadoValido } from "./locadoras.functions";
+import { certificadoValido, temCertificadoUtilizavel } from "./locadoras.functions";
+import type { CertificadoPortal } from "./portal-arquivos.server";
 
 export type Contract = {
   id: string;
@@ -62,6 +63,8 @@ export function normalize(
   customers: Map<string, CustomerInfo>,
   fechamentos: Map<string, number>,
   locadoraRaw?: Record<string, unknown>,
+  /** Certificados digitais no Portal do Cliente, por locadora (ver locadoraDe). */
+  certificadosPortal: Map<string, CertificadoPortal> = new Map(),
 ): Contract {
   const bloqueio = String(raw["bloqueio"] ?? "").trim();
   const aditivo = String(raw["Aditivo"] ?? raw["aditivo"] ?? "").trim();
@@ -95,7 +98,7 @@ export function normalize(
     inicio: raw["inicio"],
     fim: raw["fim"],
     status: bloqueio ? "bloqueado" : aditivo ? "encerrado" : "ativo",
-    ...locadoraDe(locadoraRaw),
+    ...locadoraDe(locadoraRaw, certificadosPortal),
   };
 }
 
@@ -104,21 +107,29 @@ export function normalize(
  * na mesma lista paralela que já traz `customer`/`fiador`/`fechamento`. O
  * registro cru carrega `certificado`/`certificado_senha` — por isso só o
  * necessário é extraído aqui, e o objeto bruto nunca é devolvido ao browser.
+ *
+ * O .pfx e a senha ficam no Portal do Cliente (fonte atual), com os do Bubble
+ * de reserva — mesma regra da listagem (temCertificadoUtilizavel). A validade
+ * do .pfx do portal vale mais que a data do cadastro, que fica velha quando a
+ * locadora renova.
  */
 function locadoraDe(
   raw: Record<string, unknown> | undefined,
+  certificadosPortal: Map<string, CertificadoPortal>,
 ): Pick<Contract, "locadoraId" | "locadoraNome" | "locadoraCertificadoValido"> {
   if (!raw) return { locadoraId: "", locadoraNome: "", locadoraCertificadoValido: false };
+  const locadoraId = String(raw["_id"] ?? "").trim();
+  const doPortal = certificadosPortal.get(locadoraId);
   return {
-    locadoraId: String(raw["_id"] ?? "").trim(),
+    locadoraId,
     locadoraNome: String(raw["nome"] ?? "").trim(),
     locadoraCertificadoValido: certificadoValido({
-      temCertificado:
-        !!String(raw["certificado"] ?? "") && !!String(raw["certificado_senha"] ?? ""),
+      temCertificado: temCertificadoUtilizavel(raw, doPortal),
       certificadoVencimento:
-        typeof raw["certificado_vencimento"] === "number"
+        doPortal?.validoAte ??
+        (typeof raw["certificado_vencimento"] === "number"
           ? (raw["certificado_vencimento"] as number)
-          : null,
+          : null),
     }),
   };
 }
@@ -290,8 +301,22 @@ export const getContracts = createServerFn({ method: "GET" }).handler(async () =
     seen.add(id);
     return true;
   });
+  const { certificadosNoPortal } = await import("./portal-arquivos.server");
+  const certificadosPortal = await certificadosNoPortal(
+    [...locadorasPorContratoId.values()].map((l) => ({
+      id: String(l["_id"] ?? "").trim(),
+      senhaBubble: String(l["certificado_senha"] ?? ""),
+    })),
+  );
   const contracts = deduped.map((r, i) =>
-    normalize(r, i, customers, fechamentos, locadorasPorContratoId.get(String(r["_id"] ?? ""))),
+    normalize(
+      r,
+      i,
+      customers,
+      fechamentos,
+      locadorasPorContratoId.get(String(r["_id"] ?? "")),
+      certificadosPortal,
+    ),
   );
 
   const total = contracts.length;

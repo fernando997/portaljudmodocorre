@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 
 import type { CandidatoPfx } from "./escolher-pfx.server";
+import type { CertificadoPortal } from "./portal-arquivos.server";
 import { nomePlausivel } from "./formatters";
 
 export type Locadora = {
@@ -43,19 +44,19 @@ export function certificadoValido(l: {
 
 /**
  * Locadora + dados sensíveis do certificado digital. NUNCA pode sair do
- * servidor — a URL do .pfx é pública no CDN do Bubble e a senha vem em texto
- * puro, então quem tiver os dois consegue assinar como a empresa.
+ * servidor — as URLs do .pfx são públicas (CDN do Bubble, bucket do portal) e
+ * as senhas vêm em texto puro, então quem tiver os dois assina como a empresa.
  */
 export type LocadoraComCertificado = {
   locadora: Locadora;
   email: string;
   /**
-   * Certificados (.pfx) em ordem de preferência: primeiro o do Portal do
-   * Cliente, que é a fonte atual, depois o do Bubble como reserva. A
-   * assinatura usa o primeiro que a senha abrir.
+   * Certificados (.pfx) em ordem de preferência, cada um com as senhas a
+   * tentar: primeiro o do Portal do Cliente (senha do portal, depois a do
+   * Bubble), depois o do Bubble como reserva. A assinatura usa o primeiro par
+   * arquivo + senha que abrir.
    */
   certificados: CandidatoPfx[];
-  certificadoSenha: string;
 };
 
 /** Registro cru do Bubble. Os nomes de campo são do cadastro, não do nosso tipo. */
@@ -89,6 +90,43 @@ function normalize(raw: RegistroBruto): Locadora {
     temCertificado: !!str(raw.certificado) && !!str(raw.certificado_senha),
     representanteNome: nomePlausivel(rl, nomeSocial) ? rl : "",
   };
+}
+
+/**
+ * "Tem certificado" = existe um .pfx e uma senha para tentar nele. O .pfx e a
+ * senha atuais ficam no Portal do Cliente; o Bubble ainda pode ter os antigos
+ * e serve de reserva. A mesma regra vale na vitrine (contracts.functions).
+ */
+export function temCertificadoUtilizavel(
+  raw: RegistroBruto,
+  doPortal: CertificadoPortal | undefined,
+): boolean {
+  const senhaBubble = !!str(raw.certificado_senha);
+  const peloPortal = !!doPortal && (doPortal.temSenha || senhaBubble);
+  const peloBubble = !!str(raw.certificado) && senhaBubble;
+  return peloPortal || peloBubble;
+}
+
+/**
+ * Normaliza a página consultando o certificado de cada locadora no portal.
+ * O vencimento vem de dentro do .pfx do portal quando alguma senha o abre — a
+ * data do cadastro no Bubble fica com a do certificado antigo após renovação.
+ */
+export async function normalizarComPortal(brutos: RegistroBruto[]): Promise<Locadora[]> {
+  const { certificadosNoPortal } = await import("./portal-arquivos.server");
+  const noPortal = await certificadosNoPortal(
+    brutos.map((r) => ({ id: str(r._id), senhaBubble: str(r.certificado_senha) })),
+  );
+
+  return brutos.map((raw) => {
+    const l = normalize(raw);
+    const doPortal = noPortal.get(l.id);
+    return {
+      ...l,
+      temCertificado: temCertificadoUtilizavel(raw, doPortal),
+      certificadoVencimento: doPortal?.validoAte ?? l.certificadoVencimento,
+    };
+  });
 }
 
 type PaginaBruta = { locadoras: RegistroBruto[]; total: number };
@@ -146,15 +184,14 @@ export const getLocadoras = createServerFn({ method: "GET" })
 
     const { locadoras, total } = await fetchLocadorasRaw(data.offset, data.limit, data.search);
 
-    return { locadoras: locadoras.map(normalize), total };
+    return { locadoras: await normalizarComPortal(locadoras), total };
   });
 
 /**
  * Localiza uma locadora pelo id e devolve os dados dela junto com o
  * certificado. Só pode ser chamada de dentro de um handler server-side.
  *
- * O .pfx vem do Portal do Cliente, com o do Bubble de reserva. A senha
- * sempre vem do Bubble.
+ * O .pfx e a senha vêm do Portal do Cliente, com os do Bubble de reserva.
  *
  * O endpoint do Bubble não filtra por id e devolve no máximo 50 por página,
  * então percorre as páginas até achar.
@@ -174,15 +211,27 @@ export async function getLocadoraComCertificado(
     if (achada) {
       const { buscarCertificadoPortal } = await import("./portal-arquivos.server");
       const doPortal = await buscarCertificadoPortal(locadoraId);
-      const doBubble = str(achada.certificado);
+      const urlBubble = str(achada.certificado);
+      const senhaBubble = str(achada.certificado_senha);
       const certificados: CandidatoPfx[] = [];
-      if (doPortal) certificados.push({ url: doPortal, origem: "portal" });
-      if (doBubble) certificados.push({ url: doBubble, origem: "bubble" });
+      if (doPortal) {
+        certificados.push({
+          url: doPortal.url,
+          origem: "portal",
+          senhas: [doPortal.senha, senhaBubble].filter(Boolean),
+        });
+      }
+      if (urlBubble) {
+        certificados.push({
+          url: urlBubble,
+          origem: "bubble",
+          senhas: [senhaBubble].filter(Boolean),
+        });
+      }
       return {
         locadora: normalize(achada),
         email: str(achada.email),
         certificados,
-        certificadoSenha: str(achada.certificado_senha),
       };
     }
 

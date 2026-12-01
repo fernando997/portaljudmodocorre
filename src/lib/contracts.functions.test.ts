@@ -146,6 +146,68 @@ describe("normalize", () => {
       expect(c.locadoraCertificadoValido).toBe(false);
     });
 
+    it("aceita o certificado do Portal do Cliente quando o arquivo saiu do Bubble", () => {
+      const loc = {
+        _id: "loc-5",
+        nome: "X",
+        certificado: "",
+        certificado_senha: "s3nha",
+        certificado_vencimento: Date.now() + 86_400_000,
+      };
+      expect(
+        normalize(
+          { _id: "ctr-8" },
+          0,
+          customers,
+          fechamentos,
+          loc,
+          new Map([["loc-5", { validoAte: null, temSenha: false }]]),
+        ).locadoraCertificadoValido,
+      ).toBe(true);
+      expect(
+        normalize({ _id: "ctr-8" }, 0, customers, fechamentos, loc, new Map())
+          .locadoraCertificadoValido,
+      ).toBe(false);
+    });
+
+    it("usa a validade do .pfx do portal no lugar da data desatualizada do Bubble", () => {
+      const loc = {
+        _id: "loc-7",
+        nome: "X",
+        certificado_senha: "s3nha",
+        certificado_vencimento: Date.now() - 86_400_000,
+      };
+      const renovado = new Map([["loc-7", { validoAte: Date.now() + 86_400_000, temSenha: true }]]);
+      expect(
+        normalize({ _id: "ctr-10" }, 0, customers, fechamentos, loc, renovado)
+          .locadoraCertificadoValido,
+      ).toBe(true);
+    });
+
+    it("vale com o certificado e a senha do portal, sem nada no Bubble", () => {
+      const c = normalize(
+        { _id: "ctr-11" },
+        0,
+        customers,
+        fechamentos,
+        { _id: "loc-8", nome: "X", certificado_senha: "" },
+        new Map([["loc-8", { validoAte: Date.now() + 86_400_000, temSenha: true }]]),
+      );
+      expect(c.locadoraCertificadoValido).toBe(true);
+    });
+
+    it("certificado no portal sem senha no portal nem no Bubble não vale", () => {
+      const c = normalize(
+        { _id: "ctr-9" },
+        0,
+        customers,
+        fechamentos,
+        { _id: "loc-6", nome: "X", certificado_senha: "" },
+        new Map([["loc-6", { validoAte: null, temSenha: false }]]),
+      );
+      expect(c.locadoraCertificadoValido).toBe(false);
+    });
+
     it("sem locadora resolvida (contrato sem placa, ou fora da amostra), deixa tudo vazio", () => {
       // Acontece quando a placa do contrato não tem locadora vinculada — o
       // contrato cai em "Sem procuração" e nada quebra.
