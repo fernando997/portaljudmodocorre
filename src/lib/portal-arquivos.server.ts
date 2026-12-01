@@ -63,6 +63,8 @@ async function consultarCertificado(
       method: "POST",
       headers,
       body: JSON.stringify({ locadora_bubble_id: locadoraBubbleId }),
+      // Sem isso, uma chamada pendurada no portal prende a função até o limite da Vercel.
+      signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
@@ -101,7 +103,12 @@ export async function buscarCertificadoPortal(
  *
  * Uma consulta + download por locadora a cada carregamento seria lento, então
  * a resposta fica guardada por alguns minutos. Falha do portal ou do download
- * não entra no cache: na próxima carga tenta de novo.
+ * fica guardada só por 30 s (mantendo o último resultado bom, se houver).
+ *
+ * A API do portal pode levar mais de 10 s "fria", o que travava a tela em
+ * produção. Por isso há um prazo: o que não chegou a tempo fica de fora desta
+ * resposta (a tela usa os dados do Bubble) e, quando chegar, entra no cache
+ * para a próxima carga.
  */
 export type CertificadoPortal = {
   /** Vencimento lido do .pfx; null quando nenhuma senha conhecida abre o arquivo. */
@@ -111,11 +118,16 @@ export type CertificadoPortal = {
 };
 
 const CACHE_MS = 5 * 60_000;
-const CONCORRENCIA = 50;
+/** Falha também é guardada, por pouco tempo, para não segurar o prazo a cada carga. */
+const CACHE_FALHA_MS = 30_000;
+const PRAZO_PADRAO_MS = 3_000;
 const cache = new Map<string, { cert: CertificadoPortal | null; expira: number }>();
+/** Consultas já em voo, para cargas seguidas não dispararem a mesma de novo. */
+const emAndamento = new Map<string, Promise<void>>();
 
 export function limparCacheCertificados() {
   cache.clear();
+  emAndamento.clear();
 }
 
 async function lerCertificadoPortal(
@@ -146,34 +158,55 @@ async function lerCertificadoPortal(
 
 export async function certificadosNoPortal(
   locadoras: { id: string; senhaBubble: string }[],
+  { prazoMs = PRAZO_PADRAO_MS }: { prazoMs?: number } = {},
 ): Promise<Map<string, CertificadoPortal>> {
-  const agora = Date.now();
-  const resultado = new Map<string, CertificadoPortal>();
-  const pendentes = new Map<string, string>();
   // A senha do Bubble entra na chave: trocá-la muda a leitura do .pfx.
   const chave = (id: string, senha: string) => JSON.stringify([id, senha]);
+  const vistos = new Set<string>();
+  const pedidos: { id: string; k: string }[] = [];
+  const consultas: Promise<void>[] = [];
 
   for (const { id, senhaBubble } of locadoras) {
-    if (!id || pendentes.has(id) || resultado.has(id)) continue;
-    const c = cache.get(chave(id, senhaBubble));
-    if (c && c.expira > agora) {
-      if (c.cert) resultado.set(id, c.cert);
-    } else {
-      pendentes.set(id, senhaBubble);
+    if (!id || vistos.has(id)) continue;
+    vistos.add(id);
+    const k = chave(id, senhaBubble);
+    pedidos.push({ id, k });
+
+    const c = cache.get(k);
+    if (c && c.expira > Date.now()) continue;
+
+    let p = emAndamento.get(k);
+    if (!p) {
+      p = lerCertificadoPortal(id, senhaBubble)
+        .then((r) => {
+          cache.set(
+            k,
+            r.ok
+              ? { cert: r.cert, expira: Date.now() + CACHE_MS }
+              : { cert: cache.get(k)?.cert ?? null, expira: Date.now() + CACHE_FALHA_MS },
+          );
+        })
+        .finally(() => emAndamento.delete(k));
+      emAndamento.set(k, p);
     }
+    consultas.push(p);
   }
 
-  const fila = [...pendentes];
-  for (let i = 0; i < fila.length; i += CONCORRENCIA) {
-    await Promise.all(
-      fila.slice(i, i + CONCORRENCIA).map(async ([id, senhaBubble]) => {
-        const r = await lerCertificadoPortal(id, senhaBubble);
-        if (!r.ok) return;
-        cache.set(chave(id, senhaBubble), { cert: r.cert, expira: Date.now() + CACHE_MS });
-        if (r.cert) resultado.set(id, r.cert);
+  if (consultas.length > 0) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(consultas),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, prazoMs);
       }),
-    );
+    ]);
+    clearTimeout(timer);
   }
 
+  const resultado = new Map<string, CertificadoPortal>();
+  for (const { id, k } of pedidos) {
+    const c = cache.get(k);
+    if (c?.cert) resultado.set(id, c.cert);
+  }
   return resultado;
 }

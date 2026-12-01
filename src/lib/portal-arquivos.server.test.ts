@@ -250,10 +250,45 @@ describe("certificadosNoPortal", () => {
     expect(consultas()).toBe(2);
   });
 
-  it("não guarda em cache quando o portal falha, para tentar de novo depois", async () => {
+  it("falha do portal fica guardada só por pouco tempo, para não travar toda carga", async () => {
+    const agora = Date.now();
+    const relogio = vi.spyOn(Date, "now").mockReturnValue(agora);
     fetchMock.mockResolvedValueOnce(resposta({ error: "boom" }, 500));
+
     expect((await certificadosNoPortal([{ id: "a", senhaBubble: "" }])).size).toBe(0);
+    // Logo em seguida não consulta de novo (era isso que segurava o prazo inteiro).
+    expect((await certificadosNoPortal([{ id: "a", senhaBubble: "" }])).size).toBe(0);
+    expect(consultas()).toBe(1);
+
+    // Passado o intervalo curto, tenta outra vez.
+    relogio.mockReturnValue(agora + 31_000);
     expect((await certificadosNoPortal([{ id: "a", senhaBubble: "" }])).has("a")).toBe(true);
+    expect(consultas()).toBe(2);
+  });
+  it("não segura a tela além do prazo: devolve o que já chegou e o resto vai para o cache", async () => {
+    const lento = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: { body: string }) => {
+      if (url === PORTAL_ARQUIVOS_URL && JSON.parse(init!.body).locadora_bubble_id === "c") {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      return lento(url, init);
+    });
+
+    const inicio = Date.now();
+    const r = await certificadosNoPortal(
+      [
+        { id: "a", senhaBubble: "" },
+        { id: "c", senhaBubble: "" },
+      ],
+      { prazoMs: 100 },
+    );
+    expect(Date.now() - inicio).toBeLessThan(250);
+    expect([...r.keys()]).toEqual(["a"]);
+
+    // A consulta lenta termina em segundo plano e fica no cache para a próxima carga.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const depois = await certificadosNoPortal([{ id: "c", senhaBubble: "" }], { prazoMs: 100 });
+    expect(depois.has("c")).toBe(true);
     expect(consultas()).toBe(2);
   });
 });
