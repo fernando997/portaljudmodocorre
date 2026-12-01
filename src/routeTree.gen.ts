@@ -9,25 +9,47 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as AuthenticatedRouteImport } from './routes/_authenticated'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AuthenticatedRouteImport } from './routes/_authenticated'
+import { Route as AuthenticatedAbandonadosRouteImport } from './routes/_authenticated.abandonados'
+import { Route as AuthenticatedFinalizadosRouteImport } from './routes/_authenticated.finalizados'
+import { Route as AuthenticatedHomeRouteImport } from './routes/_authenticated.home'
+import { Route as AuthenticatedLocadorasRouteImport } from './routes/_authenticated.locadoras'
 import { Route as AuthIndexRouteImport } from './routes/auth.index'
 import { Route as AuthVerifyRouteImport } from './routes/auth.verify'
-import { Route as AuthenticatedLocadorasRouteImport } from './routes/_authenticated.locadoras'
-import { Route as AuthenticatedHomeRouteImport } from './routes/_authenticated.home'
-import { Route as AuthenticatedFinalizadosRouteImport } from './routes/_authenticated.finalizados'
-import { Route as AuthenticatedAbandonadosRouteImport } from './routes/_authenticated.abandonados'
 import { Route as AuthenticatedContratosIndexRouteImport } from './routes/_authenticated.contratos.index'
 import { Route as AuthenticatedContratosIdRouteImport } from './routes/_authenticated.contratos.$id'
 
-const AuthenticatedRoute = AuthenticatedRouteImport.update({
-  id: '/_authenticated',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
+} as any)
+const AuthenticatedRoute = AuthenticatedRouteImport.update({
+  id: '/_authenticated',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthenticatedAbandonadosRoute =
+  AuthenticatedAbandonadosRouteImport.update({
+    id: '/abandonados',
+    path: '/abandonados',
+    getParentRoute: () => AuthenticatedRoute,
+  } as any)
+const AuthenticatedFinalizadosRoute =
+  AuthenticatedFinalizadosRouteImport.update({
+    id: '/finalizados',
+    path: '/finalizados',
+    getParentRoute: () => AuthenticatedRoute,
+  } as any)
+const AuthenticatedHomeRoute = AuthenticatedHomeRouteImport.update({
+  id: '/home',
+  path: '/home',
+  getParentRoute: () => AuthenticatedRoute,
+} as any)
+const AuthenticatedLocadorasRoute = AuthenticatedLocadorasRouteImport.update({
+  id: '/locadoras',
+  path: '/locadoras',
+  getParentRoute: () => AuthenticatedRoute,
 } as any)
 const AuthIndexRoute = AuthIndexRouteImport.update({
   id: '/auth/',
@@ -39,28 +61,6 @@ const AuthVerifyRoute = AuthVerifyRouteImport.update({
   path: '/auth/verify',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AuthenticatedLocadorasRoute = AuthenticatedLocadorasRouteImport.update({
-  id: '/locadoras',
-  path: '/locadoras',
-  getParentRoute: () => AuthenticatedRoute,
-} as any)
-const AuthenticatedHomeRoute = AuthenticatedHomeRouteImport.update({
-  id: '/home',
-  path: '/home',
-  getParentRoute: () => AuthenticatedRoute,
-} as any)
-const AuthenticatedFinalizadosRoute =
-  AuthenticatedFinalizadosRouteImport.update({
-    id: '/finalizados',
-    path: '/finalizados',
-    getParentRoute: () => AuthenticatedRoute,
-  } as any)
-const AuthenticatedAbandonadosRoute =
-  AuthenticatedAbandonadosRouteImport.update({
-    id: '/abandonados',
-    path: '/abandonados',
-    getParentRoute: () => AuthenticatedRoute,
-  } as any)
 const AuthenticatedContratosIndexRoute =
   AuthenticatedContratosIndexRouteImport.update({
     id: '/contratos/',
@@ -155,6 +155,13 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/_authenticated': {
       id: '/_authenticated'
       path: ''
@@ -162,12 +169,33 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/': {
-      id: '/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof IndexRouteImport
-      parentRoute: typeof rootRouteImport
+    '/_authenticated/abandonados': {
+      id: '/_authenticated/abandonados'
+      path: '/abandonados'
+      fullPath: '/abandonados'
+      preLoaderRoute: typeof AuthenticatedAbandonadosRouteImport
+      parentRoute: typeof AuthenticatedRoute
+    }
+    '/_authenticated/finalizados': {
+      id: '/_authenticated/finalizados'
+      path: '/finalizados'
+      fullPath: '/finalizados'
+      preLoaderRoute: typeof AuthenticatedFinalizadosRouteImport
+      parentRoute: typeof AuthenticatedRoute
+    }
+    '/_authenticated/home': {
+      id: '/_authenticated/home'
+      path: '/home'
+      fullPath: '/home'
+      preLoaderRoute: typeof AuthenticatedHomeRouteImport
+      parentRoute: typeof AuthenticatedRoute
+    }
+    '/_authenticated/locadoras': {
+      id: '/_authenticated/locadoras'
+      path: '/locadoras'
+      fullPath: '/locadoras'
+      preLoaderRoute: typeof AuthenticatedLocadorasRouteImport
+      parentRoute: typeof AuthenticatedRoute
     }
     '/auth/': {
       id: '/auth/'
@@ -182,34 +210,6 @@ declare module '@tanstack/react-router' {
       fullPath: '/auth/verify'
       preLoaderRoute: typeof AuthVerifyRouteImport
       parentRoute: typeof rootRouteImport
-    }
-    '/_authenticated/locadoras': {
-      id: '/_authenticated/locadoras'
-      path: '/locadoras'
-      fullPath: '/locadoras'
-      preLoaderRoute: typeof AuthenticatedLocadorasRouteImport
-      parentRoute: typeof AuthenticatedRoute
-    }
-    '/_authenticated/home': {
-      id: '/_authenticated/home'
-      path: '/home'
-      fullPath: '/home'
-      preLoaderRoute: typeof AuthenticatedHomeRouteImport
-      parentRoute: typeof AuthenticatedRoute
-    }
-    '/_authenticated/finalizados': {
-      id: '/_authenticated/finalizados'
-      path: '/finalizados'
-      fullPath: '/finalizados'
-      preLoaderRoute: typeof AuthenticatedFinalizadosRouteImport
-      parentRoute: typeof AuthenticatedRoute
-    }
-    '/_authenticated/abandonados': {
-      id: '/_authenticated/abandonados'
-      path: '/abandonados'
-      fullPath: '/abandonados'
-      preLoaderRoute: typeof AuthenticatedAbandonadosRouteImport
-      parentRoute: typeof AuthenticatedRoute
     }
     '/_authenticated/contratos/': {
       id: '/_authenticated/contratos/'
