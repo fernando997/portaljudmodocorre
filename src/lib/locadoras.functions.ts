@@ -86,31 +86,31 @@ function normalize(raw: RegistroBruto): Locadora {
     cep: str(raw.cep),
     status: str(raw.status),
     assinaturaUrl: str(raw.assinatura),
-    certificadoVencimento: num(raw.certificado_vencimento),
-    temCertificado: !!str(raw.certificado) && !!str(raw.certificado_senha),
+    // Certificado e vencimento vêm só do Portal do Cliente (normalizarComPortal);
+    // os campos de certificado do Bubble são de certificados antigos e não valem.
+    certificadoVencimento: null,
+    temCertificado: false,
     representanteNome: nomePlausivel(rl, nomeSocial) ? rl : "",
   };
 }
 
 /**
- * "Tem certificado" = existe um .pfx e uma senha para tentar nele. O .pfx e a
- * senha atuais ficam no Portal do Cliente; o Bubble ainda pode ter os antigos
- * e serve de reserva. A mesma regra vale na vitrine (contracts.functions).
+ * "Tem certificado" = o Portal do Cliente tem o .pfx da locadora e há uma senha
+ * para tentar nele (a do portal ou, de reserva, a do Bubble). O arquivo de
+ * certificado do Bubble não é usado. A mesma regra vale na vitrine
+ * (contracts.functions).
  */
 export function temCertificadoUtilizavel(
   raw: RegistroBruto,
   doPortal: CertificadoPortal | undefined,
 ): boolean {
-  const senhaBubble = !!str(raw.certificado_senha);
-  const peloPortal = !!doPortal && (doPortal.temSenha || senhaBubble);
-  const peloBubble = !!str(raw.certificado) && senhaBubble;
-  return peloPortal || peloBubble;
+  return !!doPortal && (doPortal.temSenha || !!str(raw.certificado_senha));
 }
 
 /**
  * Normaliza a página consultando o certificado de cada locadora no portal.
- * O vencimento vem de dentro do .pfx do portal quando alguma senha o abre — a
- * data do cadastro no Bubble fica com a do certificado antigo após renovação.
+ * O vencimento vem só de dentro do .pfx do portal; a data do Bubble é do
+ * certificado antigo e não é usada.
  */
 export async function normalizarComPortal(brutos: RegistroBruto[]): Promise<Locadora[]> {
   const { certificadosNoPortal } = await import("./portal-arquivos.server");
@@ -124,7 +124,7 @@ export async function normalizarComPortal(brutos: RegistroBruto[]): Promise<Loca
     return {
       ...l,
       temCertificado: temCertificadoUtilizavel(raw, doPortal),
-      certificadoVencimento: doPortal?.validoAte ?? l.certificadoVencimento,
+      certificadoVencimento: doPortal?.validoAte ?? null,
     };
   });
 }
@@ -211,7 +211,6 @@ export async function getLocadoraComCertificado(
     if (achada) {
       const { buscarCertificadoPortal } = await import("./portal-arquivos.server");
       const doPortal = await buscarCertificadoPortal(locadoraId);
-      const urlBubble = str(achada.certificado);
       const senhaBubble = str(achada.certificado_senha);
       const certificados: CandidatoPfx[] = [];
       if (doPortal) {
@@ -219,13 +218,6 @@ export async function getLocadoraComCertificado(
           url: doPortal.url,
           origem: "portal",
           senhas: [doPortal.senha, senhaBubble].filter(Boolean),
-        });
-      }
-      if (urlBubble) {
-        certificados.push({
-          url: urlBubble,
-          origem: "bubble",
-          senhas: [senhaBubble].filter(Boolean),
         });
       }
       return {

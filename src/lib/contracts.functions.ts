@@ -108,10 +108,9 @@ export function normalize(
  * registro cru carrega `certificado`/`certificado_senha` — por isso só o
  * necessário é extraído aqui, e o objeto bruto nunca é devolvido ao browser.
  *
- * O .pfx e a senha ficam no Portal do Cliente (fonte atual), com os do Bubble
- * de reserva — mesma regra da listagem (temCertificadoUtilizavel). A validade
- * do .pfx do portal vale mais que a data do cadastro, que fica velha quando a
- * locadora renova.
+ * Certificado e vencimento vêm só do Portal do Cliente — mesma regra da
+ * listagem (temCertificadoUtilizavel). O certificado e a data do Bubble são de
+ * certificados antigos e não são usados.
  */
 function locadoraDe(
   raw: Record<string, unknown> | undefined,
@@ -125,11 +124,7 @@ function locadoraDe(
     locadoraNome: String(raw["nome"] ?? "").trim(),
     locadoraCertificadoValido: certificadoValido({
       temCertificado: temCertificadoUtilizavel(raw, doPortal),
-      certificadoVencimento:
-        doPortal?.validoAte ??
-        (typeof raw["certificado_vencimento"] === "number"
-          ? (raw["certificado_vencimento"] as number)
-          : null),
+      certificadoVencimento: doPortal?.validoAte ?? null,
     }),
   };
 }

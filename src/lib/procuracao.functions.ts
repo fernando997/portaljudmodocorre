@@ -296,7 +296,6 @@ async function carregarLocadora(locadoraId: string) {
       // Só a quantidade: senha nunca vai para o log.
       senhas: c.senhas.length,
     })),
-    vencimento: registro.locadora.certificadoVencimento,
   });
   return registro;
 }
@@ -356,20 +355,13 @@ export const gerarProcuracaoAssinada = createServerFn({ method: "POST" })
     const pfxBuffer = escolha.pfx;
     const certificadoSenha = escolha.senha;
 
-    // Vale a data de dentro do .pfx: a do Bubble fica desatualizada quando a
-    // locadora renova e sobe o certificado novo no portal. Só sem ela (arquivo
-    // ilegível) cai na data do cadastro.
-    const validoAte =
-      (await validadeDoPfx(pfxBuffer, certificadoSenha))?.getTime() ??
-      locadora.certificadoVencimento;
+    // Vale a data de dentro do .pfx do portal (a do Bubble é do certificado antigo).
+    const validoAte = (await validadeDoPfx(pfxBuffer, certificadoSenha))?.getTime() ?? null;
     log("baixar-pfx", {
       bytes: pfxBuffer.length,
       origem: escolha.origem,
       descartados: escolha.falhas,
       validoAte: validoAte ? new Date(validoAte).toISOString() : null,
-      vencimentoBubble: locadora.certificadoVencimento
-        ? new Date(locadora.certificadoVencimento).toISOString()
-        : null,
     });
     if (validoAte && validoAte < Date.now()) {
       const dataBr = dataCurtaBrasilia(validoAte);

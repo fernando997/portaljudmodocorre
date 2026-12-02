@@ -81,11 +81,19 @@ describe("normalizarComPortal — 'tem certificado' na listagem", () => {
     expect(l.temCertificado).toBe(false);
   });
 
-  it("ainda aceita o certificado do Bubble enquanto ele existir", async () => {
+  it("ignora o certificado do Bubble: sem certificado no portal fica 'sem certificado'", async () => {
     const [l] = await normalizarComPortal([
-      { _id: "so-bubble", nome: "C", certificado: "//cdn/x.pfx", certificado_senha: "s" },
+      {
+        _id: "so-bubble",
+        nome: "C",
+        certificado: "//cdn/x.pfx",
+        certificado_senha: "s",
+        certificado_vencimento: new Date(2026, 0, 1).getTime(),
+      },
     ]);
-    expect(l.temCertificado).toBe(true);
+    expect(l.temCertificado).toBe(false);
+    // Nem a data de vencimento do Bubble aparece (era ela que mostrava "vencido").
+    expect(l.certificadoVencimento).toBe(null);
   });
 
   it("sem arquivo em lugar nenhum, não tem certificado", async () => {
@@ -161,23 +169,17 @@ describe("getLocadoraComCertificado — origem do certificado e da senha", () =>
     vi.restoreAllMocks();
   });
 
-  it("põe o .pfx do portal primeiro, com a senha do portal antes da do Bubble", async () => {
+  it("usa só o .pfx do portal, com a senha do portal antes da do Bubble", async () => {
     rotear(() => certificadoPortal("senha-do-portal"));
 
     const r = await getLocadoraComCertificado("loc-1");
 
-    // O do Bubble fica de reserva: em algumas locadoras só a senha antiga abre
-    // o certificado antigo.
+    // O arquivo de certificado do Bubble não é mais usado.
     expect(r?.certificados).toEqual([
       {
         url: "https://portal.exemplo/investidor-docs/cert.pfx",
         origem: "portal",
         senhas: ["senha-do-portal", "senha-do-bubble"],
-      },
-      {
-        url: "//bubble-cdn.exemplo/cert-antigo.pfx",
-        origem: "bubble",
-        senhas: ["senha-do-bubble"],
       },
     ]);
   });
@@ -194,7 +196,7 @@ describe("getLocadoraComCertificado — origem do certificado e da senha", () =>
     });
   });
 
-  it("cai no certificado do Bubble quando a locadora não tem cadastro no portal", async () => {
+  it("sem cadastro no portal, não há certificado (o do Bubble não é usado)", async () => {
     rotear(() =>
       json({
         success: true,
@@ -206,31 +208,15 @@ describe("getLocadoraComCertificado — origem do certificado e da senha", () =>
 
     const r = await getLocadoraComCertificado("loc-1");
 
-    expect(r?.certificados).toEqual([
-      {
-        url: "//bubble-cdn.exemplo/cert-antigo.pfx",
-        origem: "bubble",
-        senhas: ["senha-do-bubble"],
-      },
-    ]);
+    expect(r?.certificados).toEqual([]);
   });
 
-  it("cai no certificado do Bubble quando o portal está fora do ar", async () => {
+  it("portal fora do ar: sem certificado (o do Bubble não é usado)", async () => {
     rotear(() => json({ error: "erro interno" }, 500));
 
     const r = await getLocadoraComCertificado("loc-1");
 
-    expect(r?.certificados.map((c) => c.origem)).toEqual(["bubble"]);
-  });
-
-  it("lista vazia quando não há certificado nem no portal nem no Bubble", async () => {
-    registroBubble.certificado = "";
-    try {
-      rotear(() => json({ success: true, total: 0, arquivos: [] }));
-      expect((await getLocadoraComCertificado("loc-1"))?.certificados).toEqual([]);
-    } finally {
-      registroBubble.certificado = "//bubble-cdn.exemplo/cert-antigo.pfx";
-    }
+    expect(r?.certificados).toEqual([]);
   });
 
   it("não consulta o portal quando a locadora não existe no Bubble", async () => {

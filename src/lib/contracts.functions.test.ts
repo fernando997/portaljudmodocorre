@@ -115,7 +115,7 @@ describe("normalize", () => {
       expect(c.locadoraNome).toBe("MOP MOTOS LOCAÇÕES");
     });
 
-    it("marca certificado válido com certificado presente e vencimento futuro", () => {
+    it("ignora o certificado do Bubble: sem certificado no portal não vale", () => {
       const c = normalize({ _id: "ctr-4" }, 0, customers, fechamentos, {
         _id: "loc-2",
         nome: "X",
@@ -123,18 +123,33 @@ describe("normalize", () => {
         certificado_senha: "s3nha",
         certificado_vencimento: Date.now() + 86_400_000,
       });
-      expect(c.locadoraCertificadoValido).toBe(true);
+      expect(c.locadoraCertificadoValido).toBe(false);
     });
 
-    it("marca certificado inválido quando vencido", () => {
-      const c = normalize({ _id: "ctr-5" }, 0, customers, fechamentos, {
-        _id: "loc-3",
-        nome: "X",
-        certificado: "//cdn/f.pfx",
-        certificado_senha: "s3nha",
-        certificado_vencimento: Date.now() - 86_400_000,
-      });
+    it("marca certificado inválido quando o .pfx do portal está vencido", () => {
+      const c = normalize(
+        { _id: "ctr-5" },
+        0,
+        customers,
+        fechamentos,
+        { _id: "loc-3", nome: "X" },
+        new Map([["loc-3", { validoAte: Date.now() - 86_400_000, temSenha: true }]]),
+      );
       expect(c.locadoraCertificadoValido).toBe(false);
+    });
+
+    it("não usa a data de vencimento do Bubble", () => {
+      // Bubble diz que venceu, mas o .pfx do portal não teve a data lida:
+      // a data do Bubble é do certificado antigo e não bloqueia.
+      const c = normalize(
+        { _id: "ctr-12" },
+        0,
+        customers,
+        fechamentos,
+        { _id: "loc-9", nome: "X", certificado_vencimento: Date.now() - 86_400_000 },
+        new Map([["loc-9", { validoAte: null, temSenha: true }]]),
+      );
+      expect(c.locadoraCertificadoValido).toBe(true);
     });
 
     it("marca certificado inválido quando falta o arquivo ou a senha", () => {
