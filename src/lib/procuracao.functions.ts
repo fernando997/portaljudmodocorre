@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 
-import { nomePlausivel } from "./formatters";
+import { dataCurtaBrasilia, nomePlausivel } from "./formatters";
 import type { FalhaPfx } from "./escolher-pfx.server";
 import type { DadosProcuracao, Representante } from "./procuracao-pdf.server";
 
@@ -11,12 +11,7 @@ import type { DadosProcuracao, Representante } from "./procuracao-pdf.server";
  * "não funcionou" genérico e o diagnóstico só sai por tentativa e erro.
  */
 type Etapa =
-  | "buscar-locadora"
-  | "validar-certificado"
-  | "baixar-pfx"
-  | "gerar-pdf"
-  | "assinar"
-  | "publicar";
+  "buscar-locadora" | "validar-certificado" | "baixar-pfx" | "gerar-pdf" | "assinar" | "publicar";
 
 function log(etapa: Etapa, dados: Record<string, unknown>) {
   console.log(`[PROCURACAO] ${etapa}`, JSON.stringify(dados));
@@ -377,7 +372,7 @@ export const gerarProcuracaoAssinada = createServerFn({ method: "POST" })
         : null,
     });
     if (validoAte && validoAte < Date.now()) {
-      const dataBr = new Date(validoAte).toLocaleDateString("pt-BR");
+      const dataBr = dataCurtaBrasilia(validoAte);
       falhar(
         "validar-certificado",
         `Certificado digital vencido em ${dataBr}. Renove antes de assinar.`,

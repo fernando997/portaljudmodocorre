@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   clausulaRepresentante,
+  dataCurtaBrasilia,
+  dataPorExtenso,
   formatCnpj,
   formatCpf,
   montarEndereco,
@@ -184,5 +186,18 @@ describe("clausulaRepresentante", () => {
     // Regressão do bug antigo, em que todas as 76 locadoras saíam com o mesmo
     // sócio administrador fixo no texto.
     expect(clausulaRepresentante(null)).not.toContain("Bonatti");
+  });
+});
+
+describe("datas no fuso de Brasília (o servidor da Vercel roda em UTC)", () => {
+  // 02/12/2026 01:30 UTC ainda é 01/12/2026 22:30 em Brasília.
+  const quaseMeiaNoiteBrasilia = new Date("2026-12-02T01:30:00Z");
+
+  it("dataPorExtenso usa o dia de Brasília", () => {
+    expect(dataPorExtenso(quaseMeiaNoiteBrasilia)).toBe("01 de dezembro de 2026");
+  });
+
+  it("dataCurtaBrasilia usa o dia de Brasília", () => {
+    expect(dataCurtaBrasilia(quaseMeiaNoiteBrasilia.getTime())).toBe("01/12/2026");
   });
 });

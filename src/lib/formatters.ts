@@ -154,10 +154,24 @@ export function clausulaRepresentante(rep?: Representante | null): string {
   return `, neste ato representado por seu representante legal, o(a) senhor(a) ${nome}${cpf}.`;
 }
 
+/**
+ * Datas sempre no fuso de Brasília. O servidor (Vercel) roda em UTC e o
+ * navegador no horário local: sem fixar o fuso, a mesma data sai com dias
+ * diferentes perto da meia-noite — errando a procuração gerada no servidor e
+ * quebrando a hidratação do React (erro #418) quando a tela renderiza datas.
+ */
+const FUSO = "America/Sao_Paulo";
+
 export function dataPorExtenso(date = new Date()): string {
   return date.toLocaleDateString("pt-BR", {
     day: "2-digit",
     month: "long",
     year: "numeric",
+    timeZone: FUSO,
   });
+}
+
+/** dd/mm/aaaa no fuso de Brasília. */
+export function dataCurtaBrasilia(quando: number | Date): string {
+  return new Date(quando).toLocaleDateString("pt-BR", { timeZone: FUSO });
 }

@@ -20,6 +20,7 @@ import {
   montarEndereco,
   qualificacaoMandante,
   dataPorExtenso,
+  dataCurtaBrasilia,
 } from "@/lib/formatters";
 import topo from "@/assets/Topo.png";
 import rodape from "@/assets/Rodape.png";
@@ -101,7 +102,7 @@ export const Route = createFileRoute("/_authenticated/locadoras")({
 function motivoBloqueio(l: Locadora): string | null {
   if (certificadoValido(l)) return null;
   if (!l.temCertificado) return "Sem certificado digital cadastrado";
-  return `Certificado vencido em ${new Date(l.certificadoVencimento!).toLocaleDateString("pt-BR")}`;
+  return `Certificado vencido em ${dataCurtaBrasilia(l.certificadoVencimento!)}`;
 }
 
 function LocadorasPage() {
