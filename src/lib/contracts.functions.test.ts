@@ -147,7 +147,7 @@ describe("normalize", () => {
         customers,
         fechamentos,
         { _id: "loc-9", nome: "X", certificado_vencimento: Date.now() - 86_400_000 },
-        new Map([["loc-9", { validoAte: null, temSenha: true }]]),
+        new Map([["loc-9", { validoAte: Date.now() + 86_400_000, temSenha: true }]]),
       );
       expect(c.locadoraCertificadoValido).toBe(true);
     });
@@ -176,7 +176,7 @@ describe("normalize", () => {
           customers,
           fechamentos,
           loc,
-          new Map([["loc-5", { validoAte: null, temSenha: false }]]),
+          new Map([["loc-5", { validoAte: Date.now() + 86_400_000, temSenha: false }]]),
         ).locadoraCertificadoValido,
       ).toBe(true);
       expect(

@@ -206,14 +206,40 @@ describe("certificadosNoPortal", () => {
 
   const consultas = () => fetchMock.mock.calls.filter((c) => c[0] === PORTAL_ARQUIVOS_URL).length;
 
-  it("devolve só as locadoras com certificado no portal, com a validade lida do .pfx", async () => {
+  it("devolve o certificado de quem tem e null (confirmado) para quem não tem", async () => {
     const r = await certificadosNoPortal([
       { id: "a", senhaBubble: "" },
       { id: "b", senhaBubble: "" },
       { id: "c", senhaBubble: "" },
     ]);
-    expect([...r.keys()].sort()).toEqual(["a", "c"]);
+    expect([...r.keys()].sort()).toEqual(["a", "b", "c"]);
     expect(r.get("a")).toEqual({ validoAte: VENCE.getTime(), temSenha: true });
+    expect(r.get("b")).toBe(null);
+  });
+
+  it("cache vencido devolve o dado antigo na hora e atualiza por trás", async () => {
+    const agora = Date.now();
+    const relogio = vi.spyOn(Date, "now").mockReturnValue(agora);
+    await certificadosNoPortal([{ id: "a", senhaBubble: "" }]);
+
+    // Passou o cache (5 min) e o portal ficou lento: não pode segurar a resposta.
+    relogio.mockReturnValue(agora + 6 * 60_000);
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: { body: string }) => {
+      await new Promise((r) => setTimeout(r, 200));
+      return original(url, init);
+    });
+    const inicio = performance.now();
+    const r = await certificadosNoPortal([{ id: "a", senhaBubble: "" }], { prazoMs: 5_000 });
+    expect(performance.now() - inicio).toBeLessThan(150);
+    expect(r.get("a")?.validoAte).toBe(VENCE.getTime());
+    expect(consultas()).toBe(2);
+  });
+
+  it("quem o portal não respondeu fica fora do mapa (desconhecido, não 'sem certificado')", async () => {
+    fetchMock.mockResolvedValue(resposta({ error: "boom" }, 500));
+    const r = await certificadosNoPortal([{ id: "a", senhaBubble: "" }]);
+    expect(r.has("a")).toBe(false);
   });
 
   it("usa a senha do Bubble quando a do portal não abre o .pfx", async () => {
@@ -290,5 +316,41 @@ describe("certificadosNoPortal", () => {
     const depois = await certificadosNoPortal([{ id: "c", senhaBubble: "" }], { prazoMs: 100 });
     expect(depois.has("c")).toBe(true);
     expect(consultas()).toBe(2);
+  });
+});
+
+describe("certificadosNoPortal — limite de chamadas simultâneas", () => {
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    limparCacheCertificados();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubEnv("PROCURACAO_X_API_KEY", "x-key");
+  });
+
+  afterEach(() => {
+    fetchMock.mockReset();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("não dispara mais de 6 consultas ao portal ao mesmo tempo", async () => {
+    // Com dezenas de chamadas simultâneas a Supabase engasga e todas estouram
+    // o tempo — a tela inteira virava "sem certificado".
+    let emVoo = 0;
+    let pico = 0;
+    fetchMock.mockImplementation(async () => {
+      emVoo++;
+      pico = Math.max(pico, emVoo);
+      await new Promise((r) => setTimeout(r, 5));
+      emVoo--;
+      return resposta({ success: true, arquivos: [] });
+    });
+
+    const ids = Array.from({ length: 30 }, (_, i) => ({ id: `loc-${i}`, senhaBubble: "" }));
+    await certificadosNoPortal(ids, { prazoMs: 5_000 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(30);
+    expect(pico).toBeLessThanOrEqual(6);
   });
 });

@@ -3,6 +3,8 @@ import {
   certificadoValido,
   getLocadoraComCertificado,
   normalizarComPortal,
+  statusCertificados,
+  filtrarBusca,
 } from "./locadoras.functions";
 import { PORTAL_ARQUIVOS_URL, limparCacheCertificados } from "./portal-arquivos.server";
 import { gerarPfxDeTeste } from "./pfx-de-teste.test-utils";
@@ -94,6 +96,45 @@ describe("normalizarComPortal — 'tem certificado' na listagem", () => {
     expect(l.temCertificado).toBe(false);
     // Nem a data de vencimento do Bubble aparece (era ela que mostrava "vencido").
     expect(l.certificadoVencimento).toBe(null);
+  });
+
+  it("statusCertificados devolve o status de cada locadora da página, inclusive sem certificado", async () => {
+    const status = await statusCertificados([
+      { _id: "so-portal", nome: "A", certificado_senha: "" },
+      { _id: "nenhum", nome: "D", certificado_senha: "s" },
+    ]);
+    expect(status).toEqual({
+      "so-portal": {
+        temCertificado: true,
+        certificadoVencimento: VENCE.getTime(),
+        certificadoSenhaInvalida: false,
+      },
+      nenhum: {
+        temCertificado: false,
+        certificadoVencimento: null,
+        certificadoSenhaInvalida: false,
+      },
+    });
+  });
+
+  it("marca senha inválida quando nenhuma senha abre o .pfx do portal", async () => {
+    // "portal-sem-senha" não tem senha no portal; a do Bubble ("x") não abre o .pfx (senha "s").
+    const status = await statusCertificados([
+      { _id: "portal-sem-senha", nome: "B", certificado_senha: "x" },
+    ]);
+    expect(status["portal-sem-senha"]).toEqual({
+      temCertificado: true,
+      certificadoVencimento: null,
+      certificadoSenhaInvalida: true,
+    });
+  });
+
+  it("statusCertificados deixa de fora quem o portal não respondeu (a tela mostra 'verificando')", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
+    const status = await statusCertificados([
+      { _id: "so-portal", nome: "A", certificado_senha: "" },
+    ]);
+    expect(status).toEqual({});
   });
 
   it("sem arquivo em lugar nenhum, não tem certificado", async () => {
@@ -243,6 +284,16 @@ describe("certificadoValido", () => {
     ).toBe(false);
   });
 
+  it("é inválido quando a senha não abre o certificado do portal", () => {
+    expect(
+      certificadoValido({
+        temCertificado: true,
+        certificadoVencimento: null,
+        certificadoSenhaInvalida: true,
+      }),
+    ).toBe(false);
+  });
+
   it("é inválido com certificado vencido", () => {
     expect(
       certificadoValido({ temCertificado: true, certificadoVencimento: Date.now() - DIA }),
@@ -265,5 +316,38 @@ describe("certificadoValido", () => {
       { temCertificado: false, certificadoVencimento: null },
     ];
     expect(casos.map(certificadoValido)).toEqual([true, false, false]);
+  });
+});
+
+describe("filtrarBusca — a busca do Bubble diferencia maiúsculas, a nossa não", () => {
+  const lista = [
+    { _id: "1", nome: "BR LOCACOES E COMERCIO DE VEICULOS LTDA POOL", cnpj: "58079293000124" },
+    { _id: "2", nome: "Br Locacoes e Comercio de Veiculos LTDA", cnpj: "58079293000124" },
+    { _id: "3", nome: "MOP MOTOS LOCAÇÕES", cnpj: "54880289000100" },
+  ];
+  const ids = (busca: string) => filtrarBusca(lista, busca).map((l) => l._id);
+
+  it("ignora maiúsculas e minúsculas", () => {
+    expect(ids("br lo")).toEqual(["1", "2"]);
+    expect(ids("BR LO")).toEqual(["1", "2"]);
+  });
+
+  it("ignora acentos", () => {
+    expect(ids("locacoes")).toEqual(["1", "2", "3"]);
+    expect(ids("LOCAÇÕES")).toEqual(["1", "2", "3"]);
+  });
+
+  it("número dentro de um nome não casa com CNPJ", () => {
+    // "54880289" está no CNPJ da MOP, mas a busca tem letras: é busca por nome.
+    expect(ids("motos 54880289")).toEqual([]);
+  });
+
+  it("acha pelo CNPJ com ou sem pontuação", () => {
+    expect(ids("54.880.289/0001-00")).toEqual(["3"]);
+    expect(ids("54880289")).toEqual(["3"]);
+  });
+
+  it("busca vazia devolve tudo", () => {
+    expect(ids("  ")).toEqual(["1", "2", "3"]);
   });
 });

@@ -53,7 +53,8 @@ export function descreverArquivoInvalido(buf: Buffer): string | null {
 
 export async function baixarPfx(url: string): Promise<Buffer> {
   const absoluta = url.startsWith("//") ? `https:${url}` : url;
-  const res = await fetch(absoluta);
+  // Download travado prenderia uma vaga do limitador de consultas ao portal.
+  const res = await fetch(absoluta, { signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }

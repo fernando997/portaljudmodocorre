@@ -64,7 +64,7 @@ export function normalize(
   fechamentos: Map<string, number>,
   locadoraRaw?: Record<string, unknown>,
   /** Certificados digitais no Portal do Cliente, por locadora (ver locadoraDe). */
-  certificadosPortal: Map<string, CertificadoPortal> = new Map(),
+  certificadosPortal: Map<string, CertificadoPortal | null> = new Map(),
 ): Contract {
   const bloqueio = String(raw["bloqueio"] ?? "").trim();
   const aditivo = String(raw["Aditivo"] ?? raw["aditivo"] ?? "").trim();
@@ -114,7 +114,7 @@ export function normalize(
  */
 function locadoraDe(
   raw: Record<string, unknown> | undefined,
-  certificadosPortal: Map<string, CertificadoPortal>,
+  certificadosPortal: Map<string, CertificadoPortal | null>,
 ): Pick<Contract, "locadoraId" | "locadoraNome" | "locadoraCertificadoValido"> {
   if (!raw) return { locadoraId: "", locadoraNome: "", locadoraCertificadoValido: false };
   const locadoraId = String(raw["_id"] ?? "").trim();
@@ -124,6 +124,8 @@ function locadoraDe(
     locadoraNome: String(raw["nome"] ?? "").trim(),
     locadoraCertificadoValido: certificadoValido({
       temCertificado: temCertificadoUtilizavel(raw, doPortal),
+      // Validade só é lida quando alguma senha abre o .pfx: sem ela, não assina.
+      certificadoSenhaInvalida: doPortal?.validoAte == null,
       certificadoVencimento: doPortal?.validoAte ?? null,
     }),
   };
@@ -297,11 +299,14 @@ export const getContracts = createServerFn({ method: "GET" }).handler(async () =
     return true;
   });
   const { certificadosNoPortal } = await import("./portal-arquivos.server");
+  // Prazo maior que o padrão: na vitrine, quem não responder a tempo aparece
+  // sem procuração assinada até a próxima carga.
   const certificadosPortal = await certificadosNoPortal(
     [...locadorasPorContratoId.values()].map((l) => ({
       id: String(l["_id"] ?? "").trim(),
       senhaBubble: String(l["certificado_senha"] ?? ""),
     })),
+    { prazoMs: 8_000 },
   );
   const contracts = deduped.map((r, i) =>
     normalize(

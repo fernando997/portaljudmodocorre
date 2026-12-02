@@ -121,13 +121,46 @@ const CACHE_MS = 5 * 60_000;
 /** Falha também é guardada, por pouco tempo, para não segurar o prazo a cada carga. */
 const CACHE_FALHA_MS = 30_000;
 const PRAZO_PADRAO_MS = 3_000;
-const cache = new Map<string, { cert: CertificadoPortal | null; expira: number }>();
+/**
+ * resolvido: o portal respondeu (cert null = confirmado que não tem). Sem
+ * resolvido, a locadora fica fora do resultado: desconhecido, não "sem".
+ */
+const cache = new Map<
+  string,
+  { cert: CertificadoPortal | null; resolvido: boolean; expira: number }
+>();
 /** Consultas já em voo, para cargas seguidas não dispararem a mesma de novo. */
 const emAndamento = new Map<string, Promise<void>>();
 
 export function limparCacheCertificados() {
   cache.clear();
   emAndamento.clear();
+}
+
+/**
+ * No máximo 6 consultas ao portal ao mesmo tempo. Com dezenas de chamadas
+ * simultâneas a Supabase sobe instâncias frias, todas estouram o tempo e a
+ * tela inteira aparecia como "sem certificado".
+ */
+const MAX_SIMULTANEAS = 6;
+let simultaneas = 0;
+const filaDeEspera: (() => void)[] = [];
+
+async function comLimite<T>(tarefa: () => Promise<T>): Promise<T> {
+  if (simultaneas >= MAX_SIMULTANEAS) {
+    // A vaga chega já contada: quem libera não decrementa (ver finally).
+    await new Promise<void>((libera) => filaDeEspera.push(libera));
+  } else {
+    simultaneas++;
+  }
+  try {
+    return await tarefa();
+  } finally {
+    const proximo = filaDeEspera.shift();
+    // Passa a vaga direto para o próximo da fila; sem fila, devolve a vaga.
+    if (proximo) proximo();
+    else simultaneas--;
+  }
 }
 
 async function lerCertificadoPortal(
@@ -138,12 +171,12 @@ async function lerCertificadoPortal(
   if (!r.ok) return { ok: false };
   if (!r.cert) return { ok: true, cert: null };
 
-  const { baixarPfx, validadeDoPfx } = await import("./escolher-pfx.server");
   const temSenha = !!r.cert.senha;
   const senhas = [...new Set([r.cert.senha, senhaBubble].filter(Boolean))];
   if (senhas.length === 0) return { ok: true, cert: { validoAte: null, temSenha } };
 
   try {
+    const { baixarPfx, validadeDoPfx } = await import("./escolher-pfx.server");
     const pfx = await baixarPfx(r.cert.url);
     for (const senha of senhas) {
       const validade = await validadeDoPfx(pfx, senha);
@@ -159,7 +192,7 @@ async function lerCertificadoPortal(
 export async function certificadosNoPortal(
   locadoras: { id: string; senhaBubble: string }[],
   { prazoMs = PRAZO_PADRAO_MS }: { prazoMs?: number } = {},
-): Promise<Map<string, CertificadoPortal>> {
+): Promise<Map<string, CertificadoPortal | null>> {
   // A senha do Bubble entra na chave: trocá-la muda a leitura do .pfx.
   const chave = (id: string, senha: string) => JSON.stringify([id, senha]);
   const vistos = new Set<string>();
@@ -176,20 +209,32 @@ export async function certificadosNoPortal(
     if (c && c.expira > Date.now()) continue;
 
     let p = emAndamento.get(k);
+    const jaTemResultado = !!c?.resolvido;
     if (!p) {
-      p = lerCertificadoPortal(id, senhaBubble)
+      p = comLimite(() => lerCertificadoPortal(id, senhaBubble))
         .then((r) => {
+          const anterior = cache.get(k);
           cache.set(
             k,
             r.ok
-              ? { cert: r.cert, expira: Date.now() + CACHE_MS }
-              : { cert: cache.get(k)?.cert ?? null, expira: Date.now() + CACHE_FALHA_MS },
+              ? { cert: r.cert, resolvido: true, expira: Date.now() + CACHE_MS }
+              : {
+                  // Falhou: mantém o último resultado bom, se houver.
+                  cert: anterior?.cert ?? null,
+                  resolvido: anterior?.resolvido ?? false,
+                  expira: Date.now() + CACHE_FALHA_MS,
+                },
           );
         })
         .finally(() => emAndamento.delete(k));
       emAndamento.set(k, p);
     }
-    consultas.push(p);
+    // Com resultado antigo em mãos, devolve ele já e deixa a atualização correr
+    // por trás — não segura a resposta esperando o portal.
+    if (!jaTemResultado) consultas.push(p);
+    // Atualização por trás não é aguardada por ninguém: falha não pode virar
+    // unhandledRejection e derrubar o processo.
+    else p.catch(() => {});
   }
 
   if (consultas.length > 0) {
@@ -203,10 +248,11 @@ export async function certificadosNoPortal(
     clearTimeout(timer);
   }
 
-  const resultado = new Map<string, CertificadoPortal>();
+  // Só entra quem o portal respondeu: com certificado, ou null (não tem).
+  const resultado = new Map<string, CertificadoPortal | null>();
   for (const { id, k } of pedidos) {
     const c = cache.get(k);
-    if (c?.cert) resultado.set(id, c.cert);
+    if (c?.resolvido) resultado.set(id, c.cert);
   }
   return resultado;
 }

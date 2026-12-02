@@ -20,6 +20,8 @@ export type Locadora = {
   assinaturaUrl: string;
   certificadoVencimento: number | null;
   temCertificado: boolean;
+  /** O portal tem o .pfx, mas nenhuma senha conhecida abre o arquivo. */
+  certificadoSenhaInvalida: boolean;
   /**
    * Representante legal do cadastro (RL_nome), já filtrado: vem string vazia
    * quando o campo tem lixo. Serve só para a procuração sem assinatura — na
@@ -37,8 +39,10 @@ export type Locadora = {
 export function certificadoValido(l: {
   temCertificado: boolean;
   certificadoVencimento: number | null;
+  /** O portal tem o .pfx, mas nenhuma senha conhecida abre o arquivo. */
+  certificadoSenhaInvalida?: boolean;
 }): boolean {
-  if (!l.temCertificado) return false;
+  if (!l.temCertificado || l.certificadoSenhaInvalida) return false;
   return !(l.certificadoVencimento && l.certificadoVencimento < Date.now());
 }
 
@@ -90,6 +94,7 @@ function normalize(raw: RegistroBruto): Locadora {
     // os campos de certificado do Bubble são de certificados antigos e não valem.
     certificadoVencimento: null,
     temCertificado: false,
+    certificadoSenhaInvalida: false,
     representanteNome: nomePlausivel(rl, nomeSocial) ? rl : "",
   };
 }
@@ -102,30 +107,76 @@ function normalize(raw: RegistroBruto): Locadora {
  */
 export function temCertificadoUtilizavel(
   raw: RegistroBruto,
-  doPortal: CertificadoPortal | undefined,
+  doPortal: CertificadoPortal | null | undefined,
 ): boolean {
   return !!doPortal && (doPortal.temSenha || !!str(raw.certificado_senha));
 }
 
+export type StatusCertificado = Pick<
+  Locadora,
+  "temCertificado" | "certificadoVencimento" | "certificadoSenhaInvalida"
+>;
+
 /**
- * Normaliza a página consultando o certificado de cada locadora no portal.
- * O vencimento vem só de dentro do .pfx do portal; a data do Bubble é do
- * certificado antigo e não é usada.
+ * Status do certificado de cada locadora, consultado no portal. O vencimento
+ * vem só de dentro do .pfx do portal; a data do Bubble é do certificado antigo.
+ *
+ * A API do portal é lenta quando está fria, por isso a tela pede isto numa
+ * chamada separada da listagem, com prazo longo: assim nunca mostra "sem
+ * certificado" só porque o portal demorou.
  */
-export async function normalizarComPortal(brutos: RegistroBruto[]): Promise<Locadora[]> {
+export async function statusCertificados(
+  brutos: RegistroBruto[],
+  prazoMs = 8_000,
+): Promise<Record<string, StatusCertificado>> {
   const { certificadosNoPortal } = await import("./portal-arquivos.server");
   const noPortal = await certificadosNoPortal(
     brutos.map((r) => ({ id: str(r._id), senhaBubble: str(r.certificado_senha) })),
+    { prazoMs },
   );
-
-  return brutos.map((raw) => {
-    const l = normalize(raw);
-    const doPortal = noPortal.get(l.id);
-    return {
-      ...l,
-      temCertificado: temCertificadoUtilizavel(raw, doPortal),
+  // Quem o portal ainda não respondeu fica fora: a tela mostra "verificando"
+  // e pergunta de novo, em vez de afirmar "sem certificado".
+  const status: Record<string, StatusCertificado> = {};
+  for (const raw of brutos) {
+    const id = str(raw._id);
+    if (!noPortal.has(id)) continue;
+    const doPortal = noPortal.get(id);
+    const temCertificado = temCertificadoUtilizavel(raw, doPortal);
+    status[id] = {
+      temCertificado,
       certificadoVencimento: doPortal?.validoAte ?? null,
+      // A validade só é lida quando alguma senha abre o .pfx.
+      certificadoSenhaInvalida: temCertificado && doPortal?.validoAte == null,
     };
+  }
+  return status;
+}
+
+/** Normaliza a página já com o status do certificado (usado nos testes). */
+export async function normalizarComPortal(brutos: RegistroBruto[]): Promise<Locadora[]> {
+  const status = await statusCertificados(brutos);
+  return brutos.map((raw) => ({ ...normalize(raw), ...status[str(raw._id)] }));
+}
+
+function semAcento(t: string): string {
+  return t
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+/**
+ * Busca por nome ou CNPJ sem diferenciar maiúsculas nem acentos. A busca do
+ * próprio Bubble diferencia ("br lo" não achava "BR LOCACOES").
+ */
+export function filtrarBusca<T extends RegistroBruto>(brutos: T[], busca: string): T[] {
+  const termo = semAcento(busca.trim());
+  if (!termo) return brutos;
+  // Só busca por CNPJ quando o termo não tem letras ("motos 2000" é nome).
+  const digitos = /[a-z]/i.test(termo) ? "" : busca.replace(/\D/g, "");
+  return brutos.filter((r) => {
+    if (semAcento(str(r.nome)).includes(termo)) return true;
+    return digitos.length >= 3 && str(r.cnpj).replace(/\D/g, "").includes(digitos);
   });
 }
 
@@ -171,20 +222,83 @@ export async function fetchLocadorasRaw(
   return { locadoras, total };
 }
 
-export const getLocadoras = createServerFn({ method: "GET" })
-  .inputValidator((d: { offset: number; limit: number; search?: string }) => ({
-    offset: z.number().int().min(0).parse(d.offset),
-    limit: z.number().int().min(1).max(100).parse(d.limit),
-    search: d.search ? z.string().parse(d.search) : "",
+/**
+ * Uma página da listagem. Com busca, traz todas do Bubble (são poucas
+ * dezenas) e filtra aqui, porque a busca do Bubble diferencia maiúsculas.
+ */
+/**
+ * Lista completa do Bubble, guardada por 30 s: a tela pede o status em blocos
+ * e repete a cada poucos segundos, e cada pedido não deve varrer o Bubble.
+ */
+const LISTA_CACHE_MS = 30_000;
+let listaCache: { em: number; lista: Promise<RegistroBruto[]> } | null = null;
+
+async function varrerBubble(): Promise<RegistroBruto[]> {
+  const todas: RegistroBruto[] = [];
+  for (let off = 0; ;) {
+    const p = await fetchLocadorasRaw(off, 100, "");
+    todas.push(...p.locadoras);
+    off += p.locadoras.length;
+    if (p.locadoras.length === 0 || off >= p.total) break;
+  }
+  return todas;
+}
+
+function buscarTodasLocadoras(): Promise<RegistroBruto[]> {
+  if (!listaCache || Date.now() - listaCache.em > LISTA_CACHE_MS) {
+    const lista = varrerBubble();
+    listaCache = { em: Date.now(), lista };
+    // Falha não fica em cache: a próxima chamada tenta de novo.
+    lista.catch(() => {
+      if (listaCache?.lista === lista) listaCache = null;
+    });
+  }
+  return listaCache.lista;
+}
+
+async function buscarPagina(offset: number, limit: number, busca: string): Promise<PaginaBruta> {
+  if (!busca.trim()) return fetchLocadorasRaw(offset, limit, "");
+  const filtradas = filtrarBusca(await buscarTodasLocadoras(), busca);
+  return { locadoras: filtradas.slice(offset, offset + limit), total: filtradas.length };
+}
+
+const validarPagina = (d: { offset: number; limit: number; search?: string }) => ({
+  offset: z.number().int().min(0).parse(d.offset),
+  limit: z.number().int().min(1).max(100).parse(d.limit),
+  search: d.search ? z.string().parse(d.search) : "",
+});
+
+/**
+ * Status dos certificados das locadoras pedidas (ver statusCertificados). Recebe
+ * os ids que a tela está mostrando — não um offset — para o status bater com a
+ * lista mesmo se o Bubble mudar de ordem entre uma chamada e outra.
+ */
+export const getCertificadosLocadoras = createServerFn({ method: "POST" })
+  .inputValidator((d: { ids: string[] }) => ({
+    ids: z.array(z.string().min(1)).max(100).parse(d.ids),
   }))
   .handler(async ({ data }) => {
     const { getAppSession } = await import("./session.server");
     const session = await getAppSession();
     if (!session.data.userId) throw new Error("Não autenticado");
 
-    const { locadoras, total } = await fetchLocadorasRaw(data.offset, data.limit, data.search);
+    const pedidos = new Set(data.ids);
+    if (pedidos.size === 0) return {};
+    const brutos = (await buscarTodasLocadoras()).filter((r) => pedidos.has(str(r._id)));
+    return statusCertificados(brutos);
+  });
 
-    return { locadoras: await normalizarComPortal(locadoras), total };
+export const getLocadoras = createServerFn({ method: "GET" })
+  .inputValidator(validarPagina)
+  .handler(async ({ data }) => {
+    const { getAppSession } = await import("./session.server");
+    const session = await getAppSession();
+    if (!session.data.userId) throw new Error("Não autenticado");
+
+    // Sem o portal: a lista aparece na hora e o status do certificado chega
+    // depois, por getCertificadosLocadoras.
+    const { locadoras, total } = await buscarPagina(data.offset, data.limit, data.search);
+    return { locadoras: locadoras.map(normalize), total };
   });
 
 /**

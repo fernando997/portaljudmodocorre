@@ -1,5 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useQuery, useMutation, queryOptions, keepPreviousData } from "@tanstack/react-query";
+import {
+  useQuery,
+  useMutation,
+  useQueryClient,
+  queryOptions,
+  keepPreviousData,
+} from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
@@ -11,7 +17,13 @@ import {
   AlertDialogContent,
   AlertDialogFooter,
 } from "@/components/ui/alert-dialog";
-import { certificadoValido, getLocadoras, type Locadora } from "@/lib/locadoras.functions";
+import {
+  certificadoValido,
+  getCertificadosLocadoras,
+  getLocadoras,
+  type Locadora,
+  type StatusCertificado,
+} from "@/lib/locadoras.functions";
 import { gerarProcuracaoAssinada, gerarProcuracaoSemAssinatura } from "@/lib/procuracao.functions";
 import {
   clausulaRepresentante,
@@ -54,21 +66,48 @@ const locadorasTodasQuery = (search: string) =>
     },
   });
 
-type Filtro = "todos" | "vencido" | "sem";
+// O status do certificado vem do portal, que é lento quando está frio: por
+// isso chega numa consulta separada da listagem. Enquanto não chega, o card
+// mostra "Verificando certificado…" em vez de um "sem certificado" falso.
+type MapaStatus = Record<string, StatusCertificado>;
+
+/**
+ * Status das locadoras que a tela está mostrando, pedido pelos ids (em blocos
+ * de 50), para bater exatamente com a lista exibida.
+ */
+const certificadosQuery = (ids: string[]) =>
+  queryOptions({
+    queryKey: ["locadoras-certificados", ids.join(",")],
+    queryFn: async (): Promise<MapaStatus> => {
+      const blocos: string[][] = [];
+      for (let i = 0; i < ids.length; i += PAGE_SIZE) blocos.push(ids.slice(i, i + PAGE_SIZE));
+      const partes = await Promise.all(
+        blocos.map((bloco) => getCertificadosLocadoras({ data: { ids: bloco } })),
+      );
+      return Object.assign({}, ...partes);
+    },
+    staleTime: 60_000,
+  });
+
+/** Tentativas (com sucesso ou não) antes de desistir de quem não respondeu. */
+const MAX_TENTATIVAS_STATUS = 20;
+
+type Filtro = "todos" | "com" | "sem";
 
 const FILTROS: { valor: Filtro; rotulo: string }[] = [
   { valor: "todos", rotulo: "Todos" },
-  { valor: "vencido", rotulo: "Certificado vencido" },
+  { valor: "com", rotulo: "Com certificado" },
   { valor: "sem", rotulo: "Sem certificado" },
 ];
 
+/** "Com certificado" = pode assinar hoje; vencido ou ausente cai em "Sem". */
 function passaNoFiltro(l: Locadora, filtro: Filtro): boolean {
-  if (filtro === "sem") return !l.temCertificado;
-  if (filtro === "vencido") {
-    return !!l.temCertificado && !!l.certificadoVencimento && l.certificadoVencimento < Date.now();
-  }
+  if (filtro === "com") return certificadoValido(l);
+  if (filtro === "sem") return !certificadoValido(l);
   return true;
 }
+
+type EstadoCertificado = "ok" | "verificando" | "erro";
 
 function dispararDownload({ url, nomeArquivo }: { url: string; nomeArquivo: string }) {
   const a = document.createElement("a");
@@ -102,6 +141,9 @@ export const Route = createFileRoute("/_authenticated/locadoras")({
 function motivoBloqueio(l: Locadora): string | null {
   if (certificadoValido(l)) return null;
   if (!l.temCertificado) return "Sem certificado digital cadastrado";
+  if (l.certificadoSenhaInvalida) {
+    return "O certificado do portal não abre com a senha cadastrada (senha errada ou arquivo inválido). Corrija no Portal do Cliente.";
+  }
   return `Certificado vencido em ${dataCurtaBrasilia(l.certificadoVencimento!)}`;
 }
 
@@ -121,14 +163,58 @@ function LocadorasPage() {
   }, [searchInput]);
 
   const filtrando = filtro !== "todos";
-  const { data, isFetching } = useQuery({
+  const queryClient = useQueryClient();
+  const { data, isFetching, isPlaceholderData } = useQuery({
     ...(filtrando ? locadorasTodasQuery(search) : locadorasQuery(page, search)),
     placeholderData: keepPreviousData,
   });
 
-  const listaBruta = data?.locadoras ?? [];
-  const locadoras = filtrando ? listaBruta.filter((l) => passaNoFiltro(l, filtro)) : listaBruta;
   const total = data?.total ?? 0;
+  const idsDaLista = (data?.locadoras ?? []).map((l) => l.id);
+  const tentativas = (q: { state: { dataUpdateCount: number; errorUpdateCount: number } }) =>
+    q.state.dataUpdateCount + q.state.errorUpdateCount;
+  const certificados = useQuery({
+    ...certificadosQuery(idsDaLista),
+    // Não pergunta pela lista provisória (a da busca anterior).
+    enabled: idsDaLista.length > 0 && !isPlaceholderData,
+    // Locadora fora da resposta = o portal ainda não respondeu por ela.
+    // Pergunta de novo a cada 3 s, até MAX_TENTATIVAS_STATUS (contando falhas).
+    refetchInterval: (q) => {
+      if (tentativas(q) >= MAX_TENTATIVAS_STATUS) return false;
+      const d = q.state.data;
+      if (!d) return q.state.status === "error" ? 3_000 : false;
+      return idsDaLista.some((id) => !d[id]) ? 3_000 : false;
+    },
+    retry: 1,
+  });
+  const status = certificados.data;
+  // Esgotadas as tentativas, quem ainda não respondeu vira "erro", não spinner eterno.
+  const estadoStatus = queryClient.getQueryState(certificadosQuery(idsDaLista).queryKey);
+  const desistiu =
+    !!estadoStatus &&
+    !certificados.isFetching &&
+    tentativas({ state: estadoStatus }) >= MAX_TENTATIVAS_STATUS;
+  const estadoDe = (id: string): EstadoCertificado =>
+    status?.[id] ? "ok" : (certificados.isError && !status) || desistiu ? "erro" : "verificando";
+
+  const listaBruta = (data?.locadoras ?? []).map((l) =>
+    status?.[l.id] ? { ...l, ...status[l.id] } : l,
+  );
+  // Filtrar exige o status de todas; até ele chegar, a lista filtrada fica vazia
+  // com a mensagem de "verificando".
+  // Ao filtrar, só entra quem já tem o status; os demais aparecem quando ele chegar.
+  const locadoras = filtrando
+    ? listaBruta.filter((l) => !!status?.[l.id] && passaNoFiltro(l, filtro))
+    : listaBruta;
+  const verificandoFiltro =
+    filtrando &&
+    !desistiu &&
+    idsDaLista.some((id) => !status?.[id]) &&
+    !(certificados.isError && !status);
+  const procuracaoAtual = procuracaoLocadora
+    ? (listaBruta.find((l) => l.id === procuracaoLocadora.id) ?? procuracaoLocadora)
+    : null;
+  const estadoProcuracao = procuracaoAtual ? estadoDe(procuracaoAtual.id) : "verificando";
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const assinar = useServerFn(gerarProcuracaoAssinada);
@@ -162,8 +248,8 @@ function LocadorasPage() {
         <p className="mt-1 text-sm text-muted-foreground">
           {filtrando
             ? `${locadoras.length} de ${listaBruta.length} ${
-                filtro === "vencido" ? "com certificado vencido" : "sem certificado"
-              }`
+                filtro === "com" ? "com certificado" : "sem certificado"
+              }${verificandoFiltro ? " · verificando certificados…" : ""}`
             : `${total} ${total === 1 ? "locadora cadastrada" : "locadoras cadastradas"}`}
         </p>
       </div>
@@ -182,7 +268,7 @@ function LocadorasPage() {
         <div className="flex flex-wrap items-center gap-2">
           {FILTROS.map((f) => {
             const ativo = filtro === f.valor;
-            const alerta = f.valor !== "todos";
+            const alerta = f.valor === "sem";
             return (
               <button
                 key={f.valor}
@@ -207,7 +293,11 @@ function LocadorasPage() {
 
       {locadoras.length === 0 ? (
         <div className="rounded-2xl border border-border/50 bg-card py-16 text-center text-sm text-muted-foreground">
-          {isFetching ? "Carregando…" : "Nenhuma locadora encontrada."}
+          {isFetching
+            ? "Carregando…"
+            : verificandoFiltro
+              ? "Verificando certificados…"
+              : "Nenhuma locadora encontrada."}
         </div>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -215,6 +305,7 @@ function LocadorasPage() {
             <LocadoraCard
               key={l.id}
               l={l}
+              estado={estadoDe(l.id)}
               onPrevia={() => setProcuracaoLocadora(l)}
               onSemAssinatura={() => semAssinaturaMutation.mutate(l.id)}
               onAssinada={() => assinarMutation.mutate(l.id)}
@@ -260,23 +351,28 @@ function LocadorasPage() {
       >
         <AlertDialogContent className="max-w-3xl border-border/50 bg-card p-0">
           <div className="max-h-[85vh] overflow-y-auto p-4">
-            {procuracaoLocadora && <ProcuracaoDocumento l={procuracaoLocadora} />}
+            {procuracaoAtual && <ProcuracaoDocumento l={procuracaoAtual} />}
           </div>
           <AlertDialogFooter className="items-center border-t border-border/40 p-4 sm:justify-between">
-            {procuracaoLocadora && (
+            {procuracaoAtual && (
               <span className="text-xs text-muted-foreground">
-                {motivoBloqueio(procuracaoLocadora) ??
-                  "Assinada digitalmente com o certificado da locadora."}
+                {estadoProcuracao === "verificando"
+                  ? "Verificando certificado…"
+                  : estadoProcuracao === "erro"
+                    ? "Não foi possível verificar o certificado. Recarregue a página."
+                    : (motivoBloqueio(procuracaoAtual) ??
+                      "Assinada digitalmente com o certificado da locadora.")}
               </span>
             )}
             <div className="flex items-center gap-2">
               <AlertDialogCancel className="mt-0 border-border/50">Fechar</AlertDialogCancel>
               <button
-                onClick={() => procuracaoLocadora && assinarMutation.mutate(procuracaoLocadora.id)}
+                onClick={() => procuracaoAtual && assinarMutation.mutate(procuracaoAtual.id)}
                 disabled={
                   assinarMutation.isPending ||
-                  !procuracaoLocadora ||
-                  !!motivoBloqueio(procuracaoLocadora)
+                  !procuracaoAtual ||
+                  estadoProcuracao !== "ok" ||
+                  !!motivoBloqueio(procuracaoAtual)
                 }
                 className="flex items-center gap-2 rounded-lg bg-gradient-to-r from-primary to-accent px-4 py-2 text-sm font-semibold text-primary-foreground shadow-md shadow-primary/25 transition-all hover:shadow-lg hover:shadow-primary/40 disabled:opacity-40 disabled:shadow-none"
               >
@@ -297,6 +393,7 @@ function LocadorasPage() {
 
 function LocadoraCard({
   l,
+  estado,
   onPrevia,
   onSemAssinatura,
   onAssinada,
@@ -304,6 +401,7 @@ function LocadoraCard({
   gerandoAssinada,
 }: {
   l: Locadora;
+  estado: EstadoCertificado;
   onPrevia: () => void;
   onSemAssinatura: () => void;
   onAssinada: () => void;
@@ -312,7 +410,15 @@ function LocadoraCard({
 }) {
   // Sem certificado ou com certificado vencido a locadora não assina: o card
   // inteiro vira destructive para o problema saltar aos olhos na listagem.
-  const bloqueio = motivoBloqueio(l);
+  // Enquanto o status não chega (ou se a consulta falhou) não há bloqueio a
+  // mostrar: o card fica neutro e o botão de assinar espera.
+  const bloqueio = estado === "ok" ? motivoBloqueio(l) : null;
+  const aviso =
+    estado === "verificando"
+      ? "Verificando certificado…"
+      : estado === "erro"
+        ? "Não foi possível verificar o certificado. Recarregue a página."
+        : null;
 
   return (
     <div
@@ -346,6 +452,17 @@ function LocadoraCard({
           </p>
         </div>
 
+        {aviso && (
+          <div className="flex items-center gap-2 rounded-lg border border-border/50 bg-background/40 px-3 py-2">
+            {estado === "verificando" ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <span className="text-xs font-medium text-muted-foreground">{aviso}</span>
+          </div>
+        )}
+
         {bloqueio && (
           <div className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-destructive" />
@@ -375,8 +492,8 @@ function LocadoraCard({
               e.stopPropagation();
               onAssinada();
             }}
-            disabled={gerandoAssinada || !!bloqueio}
-            title={bloqueio ?? undefined}
+            disabled={gerandoAssinada || estado !== "ok" || !!bloqueio}
+            title={bloqueio ?? aviso ?? undefined}
             className="flex items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary transition-colors hover:bg-primary/20 disabled:opacity-40"
           >
             {gerandoAssinada ? (
